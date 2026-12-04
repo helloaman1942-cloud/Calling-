@@ -2,9 +2,13 @@ package com.example.bluetooth
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -31,9 +35,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class VivaBluetoothManager(
     private val context: Context,
@@ -46,16 +55,34 @@ class VivaBluetoothManager(
     private val adapter: BluetoothAdapter? = bluetoothManager?.adapter
 
     private var headsetProxy: BluetoothHeadset? = null
+    private var a2dpProxy: BluetoothA2dp? = null
     private var receiverRegistered = false
+
+    private val connectMutex = Mutex()
+    private var activeConnectJob: Job? = null
     private var autoReconnectJob: Job? = null
+    private var rssiPollJob: Job? = null
     private var rfcommServerJob: Job? = null
     private var serverSocket: BluetoothServerSocket? = null
 
-    private val discoveredMap = LinkedHashMap<String, BluetoothDeviceUi>()
-    private val liveRssiMap = mutableMapOf<String, Int>()
-    private val liveBatteryMap = mutableMapOf<String, Int>()
-    private val connectedAddresses = mutableSetOf<String>()
-    private val hfpConnectedAddresses = mutableSetOf<String>()
+    @Volatile
+    private var connectingAddress: String? = null
+
+    private val discoveredMap = ConcurrentHashMap<String, BluetoothDeviceUi>()
+    private val liveRssiMap = ConcurrentHashMap<String, Int>()
+    private val liveBatteryMap = ConcurrentHashMap<String, Int>()
+
+    // Track per-transport connectedness so a single profile bounce never drops the whole session
+    private val aclConnectedAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val hfpConnectedAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val a2dpConnectedAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val bleConnectedAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val rfcommSockets = ConcurrentHashMap<String, BluetoothSocket>()
+    private val rfcommJobs = ConcurrentHashMap<String, Job>()
+    private val gattClients = ConcurrentHashMap<String, BluetoothGatt>()
+
+    // Prevent auto-reconnect loops when user explicitly pressed Disconnect
+    private val manuallyDisconnectedAddresses = ConcurrentHashMap.newKeySet<String>()
 
     private val _state = MutableStateFlow(
         BluetoothManagerState(
@@ -67,16 +94,128 @@ class VivaBluetoothManager(
 
     private val profileListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
-            if (profile == BluetoothProfile.HEADSET && proxy is BluetoothHeadset) {
-                headsetProxy = proxy
-                refreshDevices()
+            when (profile) {
+                BluetoothProfile.HEADSET -> if (proxy is BluetoothHeadset) {
+                    headsetProxy = proxy
+                }
+                BluetoothProfile.A2DP -> if (proxy is BluetoothA2dp) {
+                    a2dpProxy = proxy
+                }
             }
+            refreshDevices()
         }
 
         override fun onServiceDisconnected(profile: Int) {
-            if (profile == BluetoothProfile.HEADSET) {
-                headsetProxy = null
-                hfpConnectedAddresses.clear()
+            when (profile) {
+                BluetoothProfile.HEADSET -> {
+                    headsetProxy = null
+                    hfpConnectedAddresses.clear()
+                }
+                BluetoothProfile.A2DP -> {
+                    a2dpProxy = null
+                    a2dpConnectedAddresses.clear()
+                }
+            }
+            refreshDevices()
+        }
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            val device = gatt.device ?: return
+            val address = device.address
+            val name = safeDeviceName(device)
+
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                bleConnectedAddresses.add(address)
+                manuallyDisconnectedAddresses.remove(address)
+                if (connectingAddress == address) {
+                    connectingAddress = null
+                }
+                try {
+                    gatt.readRemoteRssi()
+                    gatt.discoverServices()
+                } catch (_: SecurityException) {
+                }
+                scope.launch {
+                    val wasReconnecting = _state.value.reconnectAttempt > 0
+                    _state.update { it.copy(reconnectAttempt = 0) }
+                    persistDevice(device, qrVerified = false, connectedNow = true)
+                    repository.recordConnectionEvent(
+                        deviceAddress = address,
+                        deviceName = name,
+                        eventType = if (wasReconnecting) "Reconnected" else "Connected",
+                        detail = "BLE GATT link established",
+                        rssiDbm = liveRssiMap[address]
+                    )
+                    maybeNotifyReconnect(name)
+                    refreshDevices()
+                    startRssiPollingIfNeeded()
+                }
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                val hadBle = bleConnectedAddresses.remove(address)
+                closeGattClient(address)
+                if (connectingAddress == address) {
+                    connectingAddress = null
+                }
+                if (hadBle) {
+                    handleTransportDisconnected(device, transportLabel = "BLE link lost (status $status)")
+                } else {
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        postBanner("Could not reach $name over BLE (status $status).", isError = true)
+                    }
+                    refreshDevices()
+                }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) return
+            val batteryService = gatt.getService(BATTERY_SERVICE_UUID) ?: return
+            val batteryChar = batteryService.getCharacteristic(BATTERY_LEVEL_CHAR_UUID) ?: return
+            try {
+                gatt.readCharacteristic(batteryChar)
+            } catch (_: SecurityException) {
+            }
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == BATTERY_LEVEL_CHAR_UUID) {
+                @Suppress("DEPRECATION")
+                val level = characteristic.value?.firstOrNull()?.toInt()?.and(0xFF)
+                if (level != null && level in 0..100) {
+                    liveBatteryMap[gatt.device.address] = level
+                    refreshDevices()
+                }
+            }
+        }
+
+        override fun onCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == BATTERY_LEVEL_CHAR_UUID) {
+                val level = value.firstOrNull()?.toInt()?.and(0xFF)
+                if (level != null && level in 0..100) {
+                    liveBatteryMap[gatt.device.address] = level
+                    refreshDevices()
+                }
+            }
+        }
+
+        override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                liveRssiMap[gatt.device.address] = rssi
+                _state.update { it.copy(lastSignalMeasuredAt = System.currentTimeMillis()) }
                 refreshDevices()
             }
         }
@@ -91,15 +230,17 @@ class VivaBluetoothManager(
                     val enabled = btState == BluetoothAdapter.STATE_ON
                     _state.update { it.copy(isBluetoothEnabled = enabled) }
                     if (enabled) {
-                        bindHeadsetProxy()
+                        manuallyDisconnectedAddresses.clear()
+                        bindProfileProxies()
                         refreshDevices()
-                        scheduleAutoReconnect()
+                        scheduleAutoReconnect(resetAttempts = true)
                     } else {
-                        connectedAddresses.clear()
-                        hfpConnectedAddresses.clear()
+                        clearAllLiveTransports()
+                        autoReconnectJob?.cancel()
                         _state.update {
                             it.copy(
                                 isScanning = false,
+                                reconnectAttempt = 0,
                                 connectionStatus = BluetoothConnectionStatus.DISCONNECTED,
                                 activeDevice = null
                             )
@@ -135,32 +276,37 @@ class VivaBluetoothManager(
                     val device = getParcelableDevice(intent) ?: return
                     val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
                     val prevState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                    val name = safeDeviceName(device)
 
                     when (bondState) {
                         BluetoothDevice.BOND_BONDED -> {
                             discoveredMap.remove(device.address)
                             _state.update { it.copy(pairingPrompt = null) }
-                            val name = safeDeviceName(device)
                             postBanner("Paired with $name")
                             scope.launch {
                                 persistDevice(device, qrVerified = false, connectedNow = false)
+                                repository.recordConnectionEvent(
+                                    deviceAddress = device.address,
+                                    deviceName = name,
+                                    eventType = "Paired",
+                                    detail = "Bluetooth pairing completed",
+                                    rssiDbm = liveRssiMap[device.address]
+                                )
                                 refreshDevices()
-                                if (supportsHfp(device)) {
-                                    connectDevice(device.address)
-                                }
+                                connectDevice(device.address)
                             }
                         }
 
                         BluetoothDevice.BOND_NONE -> {
                             _state.update { it.copy(pairingPrompt = null) }
                             if (prevState == BluetoothDevice.BOND_BONDING) {
-                                postBanner("Pairing cancelled or failed for ${safeDeviceName(device)}.", isError = true)
+                                postBanner("Pairing cancelled or failed for $name.", isError = true)
                             }
                             refreshDevices()
                         }
 
                         BluetoothDevice.BOND_BONDING -> {
-                            postBanner("Pairing with ${safeDeviceName(device)}...")
+                            postBanner("Pairing with $name...")
                             refreshDevices()
                         }
                     }
@@ -186,17 +332,64 @@ class VivaBluetoothManager(
                     val device = getParcelableDevice(intent) ?: return
                     val newState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
                     val prevState = intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, BluetoothProfile.STATE_DISCONNECTED)
-                    handleConnectionChange(device, newState == BluetoothProfile.STATE_CONNECTED, isHfp = true, wasConnected = prevState == BluetoothProfile.STATE_CONNECTED)
+                    handleProfileStateChange(
+                        device = device,
+                        connected = newState == BluetoothProfile.STATE_CONNECTED,
+                        wasConnected = prevState == BluetoothProfile.STATE_CONNECTED,
+                        profileSet = hfpConnectedAddresses,
+                        profileLabel = "HFP"
+                    )
+                }
+
+                BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
+                    val device = getParcelableDevice(intent) ?: return
+                    val newState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
+                    val prevState = intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, BluetoothProfile.STATE_DISCONNECTED)
+                    handleProfileStateChange(
+                        device = device,
+                        connected = newState == BluetoothProfile.STATE_CONNECTED,
+                        wasConnected = prevState == BluetoothProfile.STATE_CONNECTED,
+                        profileSet = a2dpConnectedAddresses,
+                        profileLabel = "Audio"
+                    )
                 }
 
                 BluetoothDevice.ACTION_ACL_CONNECTED -> {
                     val device = getParcelableDevice(intent) ?: return
-                    handleConnectionChange(device, isConnected = true, isHfp = false, wasConnected = false)
+                    val wasAlreadyConnected = isAddressConnected(device.address)
+                    aclConnectedAddresses.add(device.address)
+                    manuallyDisconnectedAddresses.remove(device.address)
+                    if (!wasAlreadyConnected) {
+                        val name = safeDeviceName(device)
+                        scope.launch {
+                            val wasReconnecting = _state.value.reconnectAttempt > 0
+                            _state.update { it.copy(reconnectAttempt = 0) }
+                            persistDevice(device, qrVerified = false, connectedNow = true)
+                            repository.recordConnectionEvent(
+                                deviceAddress = device.address,
+                                deviceName = name,
+                                eventType = if (wasReconnecting) "Reconnected" else "Connected",
+                                detail = "Bluetooth ACL link active",
+                                rssiDbm = liveRssiMap[device.address]
+                            )
+                            maybeNotifyReconnect(name)
+                            refreshDevices()
+                        }
+                    } else {
+                        refreshDevices()
+                    }
                 }
 
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                     val device = getParcelableDevice(intent) ?: return
-                    handleConnectionChange(device, isConnected = false, isHfp = false, wasConnected = true)
+                    val hadAcl = aclConnectedAddresses.remove(device.address)
+                    hfpConnectedAddresses.remove(device.address)
+                    a2dpConnectedAddresses.remove(device.address)
+                    if (hadAcl && !isAddressConnected(device.address)) {
+                        handleTransportDisconnected(device, transportLabel = "Bluetooth link disconnected")
+                    } else {
+                        refreshDevices()
+                    }
                 }
             }
         }
@@ -213,6 +406,7 @@ class VivaBluetoothManager(
                 addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
                 addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
                 addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+                addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
                 addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             }
@@ -224,9 +418,9 @@ class VivaBluetoothManager(
             }
             receiverRegistered = true
         }
-        bindHeadsetProxy()
+        bindProfileProxies()
         refreshDevices()
-        scheduleAutoReconnect()
+        scheduleAutoReconnect(resetAttempts = true)
     }
 
     fun updatePermissionState() {
@@ -238,7 +432,7 @@ class VivaBluetoothManager(
             )
         }
         if (granted) {
-            bindHeadsetProxy()
+            bindProfileProxies()
             refreshDevices()
         }
     }
@@ -315,6 +509,19 @@ class VivaBluetoothManager(
     }
 
     @SuppressLint("MissingPermission")
+    fun refreshLiveSignal() {
+        val activeBle = _state.value.activeDevice?.address?.let { gattClients[it] }
+        if (activeBle != null && hasScanAndConnectPermissions()) {
+            try {
+                activeBle.readRemoteRssi()
+                return
+            } catch (_: SecurityException) {
+            }
+        }
+        startDiscovery()
+    }
+
+    @SuppressLint("MissingPermission")
     fun pairDevice(address: String) {
         if (!hasScanAndConnectPermissions() || adapter == null) {
             postBanner("Bluetooth permission required to pair.", isError = true)
@@ -346,8 +553,7 @@ class VivaBluetoothManager(
         try {
             val device = adapter.getRemoteDevice(prompt.address)
             if (!confirm) {
-                val cancelMethod = device.javaClass.getMethod("cancelBondProcess")
-                cancelMethod.invoke(device)
+                device.javaClass.getMethod("cancelBondProcess").invoke(device)
                 postBanner("Pairing rejected.")
                 return
             }
@@ -357,55 +563,134 @@ class VivaBluetoothManager(
                 device.setPairingConfirmation(true)
             }
         } catch (_: Exception) {
-            // System pairing dialog handles confirmation if hidden API is restricted
         }
     }
 
+    /**
+     * Manual reconnect button entrypoint: targets active/last connected/first trusted bonded device.
+     */
+    fun manualReconnect() {
+        val currentState = _state.value
+        val target = currentState.activeDevice?.address
+            ?: currentState.lastConnectedDevice?.address
+            ?: currentState.pairedDevices.firstOrNull { it.isTrustedAutoReconnect }?.address
+            ?: currentState.pairedDevices.firstOrNull()?.address
+
+        if (target == null) {
+            postBanner("No paired device found to reconnect. Pair a device first.", isError = true)
+            return
+        }
+        manuallyDisconnectedAddresses.remove(target)
+        _state.update { it.copy(reconnectAttempt = 0) }
+        connectDevice(target, isManualReconnect = true)
+    }
+
     @SuppressLint("MissingPermission")
-    fun connectDevice(address: String) {
+    fun connectDevice(address: String, isManualReconnect: Boolean = false) {
         if (!hasScanAndConnectPermissions() || adapter == null) {
             postBanner("Bluetooth Connect permission required.", isError = true)
             return
         }
-        scope.launch {
-            try {
-                val device = adapter.getRemoteDevice(address)
-                if (device.bondState != BluetoothDevice.BOND_BONDED) {
-                    pairDevice(address)
-                    return@launch
-                }
-                _state.update { it.copy(connectionStatus = BluetoothConnectionStatus.CONNECTING) }
+        if (!adapter.isEnabled) {
+            postBanner("Turn on Bluetooth before connecting.", isError = true)
+            return
+        }
+        if (isAddressConnected(address) && !isManualReconnect) {
+            refreshDevices()
+            return
+        }
+        if (connectingAddress == address && activeConnectJob?.isActive == true) {
+            // Avoid unnecessary repeated overlapping connection attempts
+            return
+        }
 
-                val proxy = headsetProxy
-                var invoked = false
-                if (proxy != null) {
-                    try {
-                        val connectMethod = proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
-                        val result = connectMethod.invoke(proxy, device) as? Boolean ?: false
-                        invoked = result
-                    } catch (_: Exception) {
-                        invoked = false
+        manuallyDisconnectedAddresses.remove(address)
+        autoReconnectJob?.cancel()
+        activeConnectJob?.cancel()
+
+        activeConnectJob = scope.launch {
+            connectMutex.withLock {
+                connectingAddress = address
+                try {
+                    val device = adapter.getRemoteDevice(address)
+                    val name = safeDeviceName(device)
+                    if (device.bondState != BluetoothDevice.BOND_BONDED && device.type != BluetoothDevice.DEVICE_TYPE_LE) {
+                        connectingAddress = null
+                        pairDevice(address)
+                        return@withLock
                     }
-                }
 
-                if (!invoked) {
-                    // Fallback: attempt standard RFCOMM link if VIVA companion or open system BT settings
-                    val rfcommOk = tryRfcommConnect(device)
-                    if (!rfcommOk) {
-                        postBanner(
-                            "Android restricted direct HFP profile connect for ${safeDeviceName(device)}. Tap 'Open BT Settings' or connect from your watch/headset.",
-                            isError = false
+                    _state.update {
+                        it.copy(
+                            connectionStatus = if (it.reconnectAttempt > 0) BluetoothConnectionStatus.RECONNECTING
+                            else BluetoothConnectionStatus.CONNECTING
                         )
                     }
-                } else {
-                    postBanner("Connecting HFP audio to ${safeDeviceName(device)}...")
-                }
+                    updateForegroundServiceStatus(null)
 
-                delay(1800)
-                refreshDevices()
-            } catch (e: Exception) {
-                postBanner("Connect failed: ${e.message ?: "Device unreachable"}", isError = true)
-                refreshDevices()
+                    if (adapter.isDiscovering) {
+                        try {
+                            adapter.cancelDiscovery()
+                        } catch (_: SecurityException) {
+                        }
+                    }
+
+                    val completed = withTimeoutOrNull(CONNECTION_TIMEOUT_MS) {
+                        var transportStarted = false
+
+                        // 1) Classic HFP / A2DP profile connection where supported
+                        if (device.type != BluetoothDevice.DEVICE_TYPE_LE) {
+                            val hfpOk = tryConnectProfile(headsetProxy, device)
+                            val a2dpOk = tryConnectProfile(a2dpProxy, device)
+                            transportStarted = hfpOk || a2dpOk
+                        }
+
+                        // 2) Persistent BLE GATT connection for BLE / Dual-mode devices
+                        if (device.type == BluetoothDevice.DEVICE_TYPE_LE ||
+                            device.type == BluetoothDevice.DEVICE_TYPE_DUAL ||
+                            !transportStarted
+                        ) {
+                            connectBleGatt(device)
+                            transportStarted = true
+                        }
+
+                        // 3) Persistent VIVA RFCOMM companion link if Classic non-audio peer
+                        if (!transportStarted || (!supportsHfp(device) && device.type != BluetoothDevice.DEVICE_TYPE_LE)) {
+                            openPersistentRfcommLink(device)
+                        }
+
+                        // Wait briefly until at least one transport reports connected or timeout hits
+                        val deadline = System.currentTimeMillis() + (CONNECTION_TIMEOUT_MS - 1000L)
+                        while (System.currentTimeMillis() < deadline && isActive) {
+                            if (isAddressConnected(address)) break
+                            delay(400L)
+                        }
+                        isAddressConnected(address)
+                    } ?: false
+
+                    if (!completed && !isAddressConnected(address)) {
+                        closeGattClient(address)
+                        closeRfcommSocket(address)
+                        repository.recordConnectionEvent(
+                            deviceAddress = address,
+                            deviceName = name,
+                            eventType = "Timeout",
+                            detail = "Connection timed out after 12s"
+                        )
+                        postBanner(
+                            "Connection to $name timed out. Ensure the device is awake and in range, then tap Reconnect.",
+                            isError = true
+                        )
+                    } else if (isAddressConnected(address)) {
+                        _state.update { it.copy(reconnectAttempt = 0) }
+                        postBanner("Connected to $name")
+                    }
+                } catch (e: Exception) {
+                    postBanner("Connection error: ${e.message ?: "Device unreachable"}", isError = true)
+                } finally {
+                    if (connectingAddress == address) connectingAddress = null
+                    refreshDevices()
+                }
             }
         }
     }
@@ -413,26 +698,35 @@ class VivaBluetoothManager(
     @SuppressLint("MissingPermission")
     fun disconnectDevice(address: String) {
         if (!hasScanAndConnectPermissions() || adapter == null) return
+        manuallyDisconnectedAddresses.add(address)
+        autoReconnectJob?.cancel()
+        if (connectingAddress == address) {
+            activeConnectJob?.cancel()
+            connectingAddress = null
+        }
+
         scope.launch {
             try {
                 val device = adapter.getRemoteDevice(address)
-                val proxy = headsetProxy
-                var disconnected = false
-                if (proxy != null) {
-                    try {
-                        val method = proxy.javaClass.getMethod("disconnect", BluetoothDevice::class.java)
-                        disconnected = method.invoke(proxy, device) as? Boolean ?: false
-                    } catch (_: Exception) {
-                        disconnected = false
-                    }
-                }
-                connectedAddresses.remove(address)
+                val name = safeDeviceName(device)
+
+                closeGattClient(address)
+                closeRfcommSocket(address)
+                tryDisconnectProfile(headsetProxy, device)
+                tryDisconnectProfile(a2dpProxy, device)
+
+                aclConnectedAddresses.remove(address)
                 hfpConnectedAddresses.remove(address)
-                if (!disconnected) {
-                    postBanner("Requested disconnect for ${safeDeviceName(device)}. If OS holds HFP lock, toggle in System Bluetooth settings.")
-                } else {
-                    postBanner("Disconnected ${safeDeviceName(device)}")
-                }
+                a2dpConnectedAddresses.remove(address)
+                bleConnectedAddresses.remove(address)
+
+                repository.recordConnectionEvent(
+                    deviceAddress = address,
+                    deviceName = name,
+                    eventType = "Disconnected",
+                    detail = "Disconnected manually"
+                )
+                postBanner("Disconnected $name")
                 refreshDevices()
             } catch (e: Exception) {
                 postBanner("Disconnect error: ${e.message}", isError = true)
@@ -442,21 +736,26 @@ class VivaBluetoothManager(
 
     @SuppressLint("MissingPermission")
     fun forgetDevice(address: String) {
+        manuallyDisconnectedAddresses.add(address)
+        autoReconnectJob?.cancel()
         scope.launch {
             try {
+                closeGattClient(address)
+                closeRfcommSocket(address)
                 if (hasScanAndConnectPermissions() && adapter != null) {
                     val device = adapter.getRemoteDevice(address)
                     if (device.bondState == BluetoothDevice.BOND_BONDED) {
                         try {
-                            val removeBond = device.javaClass.getMethod("removeBond")
-                            removeBond.invoke(device)
+                            device.javaClass.getMethod("removeBond").invoke(device)
                         } catch (_: Exception) {
                             postBanner("Removed from VIVA list. Unpair in Android Bluetooth Settings if system retains bond.")
                         }
                     }
                 }
-                connectedAddresses.remove(address)
+                aclConnectedAddresses.remove(address)
                 hfpConnectedAddresses.remove(address)
+                a2dpConnectedAddresses.remove(address)
+                bleConnectedAddresses.remove(address)
                 discoveredMap.remove(address)
                 repository.deleteDevice(address)
                 refreshDevices()
@@ -486,7 +785,7 @@ class VivaBluetoothManager(
             val address = payload.btAddress
             if (address == null) {
                 postBanner(
-                    "QR verified (${payload.verifyCode}) for ${payload.deviceName}, but device did not advertise its MAC address (restricted on newer Android). Scan Nearby Devices to pair.",
+                    "QR verified (${payload.verifyCode}) for ${payload.deviceName}. Scan Nearby Devices to pair.",
                     isError = false
                 )
                 return@launch
@@ -504,7 +803,6 @@ class VivaBluetoothManager(
                     connectedNow = false,
                     overrideName = payload.deviceName
                 )
-                // Attempt VIVA RFCOMM token handshake if peer is running VIVA server, then bond
                 tryVivaQrHandshake(device, payload.token)
                 if (device.bondState != BluetoothDevice.BOND_BONDED) {
                     pairDevice(address)
@@ -525,12 +823,11 @@ class VivaBluetoothManager(
             try {
                 serverSocket = adapter.listenUsingRfcommWithServiceRecord("VIVA_QR_PAIR", VIVA_RFCOMM_UUID)
                 _state.update { it.copy(qrConnectionSessionActive = true) }
-                while (true) {
+                while (isActive) {
                     val socket = serverSocket?.accept() ?: break
                     handleIncomingVivaSocket(socket)
                 }
             } catch (_: IOException) {
-                // Server closed or BT disabled
             } finally {
                 _state.update { it.copy(qrConnectionSessionActive = false) }
             }
@@ -548,6 +845,361 @@ class VivaBluetoothManager(
         _state.update { it.copy(qrConnectionSessionActive = false) }
     }
 
+    fun openSystemBluetoothSettings() {
+        val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        context.startActivity(intent)
+    }
+
+    fun refreshDevices() {
+        scope.launch {
+            val savedList = repository.rememberedDevices.first()
+            val savedMap = savedList.associateBy { it.address }
+
+            if (!hasScanAndConnectPermissions() || adapter == null) {
+                val fallbackPaired = savedList.map { entity ->
+                    BluetoothDeviceUi(
+                        address = entity.address,
+                        originalName = entity.originalName,
+                        customAlias = entity.customAlias,
+                        deviceType = entity.deviceType,
+                        transportType = entity.transportType,
+                        isBonded = true,
+                        isConnected = false,
+                        supportsHfp = entity.supportsHfp,
+                        rssiDbm = entity.lastRssi,
+                        batteryLevel = entity.lastBatteryLevel,
+                        lastConnectedAt = entity.lastConnectedAt,
+                        isTrustedAutoReconnect = entity.isTrustedAutoReconnect,
+                        isQrVerified = entity.isQrVerified
+                    )
+                }
+                _state.update {
+                    it.copy(
+                        pairedDevices = fallbackPaired,
+                        discoveredDevices = emptyList(),
+                        connectionStatus = BluetoothConnectionStatus.DISCONNECTED,
+                        activeDevice = null,
+                        lastConnectedDevice = fallbackPaired.maxByOrNull { d -> d.lastConnectedAt ?: 0L }
+                    )
+                }
+                return@launch
+            }
+
+            @SuppressLint("MissingPermission")
+            val bondedSet = try {
+                adapter.bondedDevices.orEmpty()
+            } catch (_: SecurityException) {
+                emptySet()
+            }
+
+            @SuppressLint("MissingPermission")
+            val hfpLive = try {
+                headsetProxy?.connectedDevices.orEmpty().map { it.address }.toSet()
+            } catch (_: Exception) {
+                emptySet()
+            }
+            hfpConnectedAddresses.clear()
+            hfpConnectedAddresses.addAll(hfpLive)
+
+            @SuppressLint("MissingPermission")
+            val a2dpLive = try {
+                a2dpProxy?.connectedDevices.orEmpty().map { it.address }.toSet()
+            } catch (_: Exception) {
+                emptySet()
+            }
+            a2dpConnectedAddresses.clear()
+            a2dpConnectedAddresses.addAll(a2dpLive)
+
+            // Also include any BLE-connected non-bonded devices in our paired/saved UI
+            val pairedUis = bondedSet.map { device ->
+                buildDeviceUi(device, savedEntity = savedMap[device.address])
+            }.sortedWith(
+                compareByDescending<BluetoothDeviceUi> { it.isConnected }
+                    .thenByDescending { it.lastConnectedAt ?: 0L }
+                    .thenBy { it.displayName.lowercase() }
+            )
+
+            val active = pairedUis.firstOrNull { it.isConnected }
+                ?: bleConnectedAddresses.firstNotNullOfOrNull { addr ->
+                    try {
+                        val dev = adapter.getRemoteDevice(addr)
+                        buildDeviceUi(dev, savedEntity = savedMap[addr])
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+
+            val lastConn = active ?: pairedUis
+                .filter { it.lastConnectedAt != null }
+                .maxByOrNull { it.lastConnectedAt ?: 0L }
+                ?: savedList.maxByOrNull { it.lastConnectedAt ?: 0L }?.let { e ->
+                    BluetoothDeviceUi(
+                        address = e.address,
+                        originalName = e.originalName,
+                        customAlias = e.customAlias,
+                        deviceType = e.deviceType,
+                        transportType = e.transportType,
+                        isBonded = bondedSet.any { it.address == e.address },
+                        supportsHfp = e.supportsHfp,
+                        rssiDbm = e.lastRssi,
+                        batteryLevel = e.lastBatteryLevel,
+                        lastConnectedAt = e.lastConnectedAt,
+                        isTrustedAutoReconnect = e.isTrustedAutoReconnect,
+                        isQrVerified = e.isQrVerified
+                    )
+                }
+
+            val status = when {
+                active != null -> BluetoothConnectionStatus.CONNECTED
+                connectingAddress != null -> {
+                    if (_state.value.reconnectAttempt > 0) BluetoothConnectionStatus.RECONNECTING
+                    else BluetoothConnectionStatus.CONNECTING
+                }
+                _state.value.reconnectAttempt > 0 -> BluetoothConnectionStatus.RECONNECTING
+                else -> BluetoothConnectionStatus.DISCONNECTED
+            }
+
+            val discoveredUis = discoveredMap.values
+                .filter { disc -> bondedSet.none { it.address == disc.address } }
+                .sortedByDescending { it.rssiDbm ?: -120 }
+
+            _state.update {
+                it.copy(
+                    isBluetoothEnabled = adapter.isEnabled,
+                    pairedDevices = pairedUis,
+                    discoveredDevices = discoveredUis,
+                    activeDevice = active,
+                    lastConnectedDevice = lastConn,
+                    connectionStatus = status
+                )
+            }
+
+            updateForegroundServiceStatus(active)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleProfileStateChange(
+        device: BluetoothDevice,
+        connected: Boolean,
+        wasConnected: Boolean,
+        profileSet: MutableSet<String>,
+        profileLabel: String
+    ) {
+        val address = device.address
+        val name = safeDeviceName(device)
+        if (connected) {
+            val alreadyConnected = isAddressConnected(address)
+            profileSet.add(address)
+            manuallyDisconnectedAddresses.remove(address)
+            readBatteryLevel(device)?.let { liveBatteryMap[address] = it }
+
+            scope.launch {
+                val wasReconnecting = _state.value.reconnectAttempt > 0
+                _state.update { it.copy(reconnectAttempt = 0) }
+                persistDevice(device, qrVerified = false, connectedNow = true)
+                if (!alreadyConnected) {
+                    repository.recordConnectionEvent(
+                        deviceAddress = address,
+                        deviceName = name,
+                        eventType = if (wasReconnecting) "Reconnected" else "Connected",
+                        detail = "$profileLabel profile connected",
+                        rssiDbm = liveRssiMap[address]
+                    )
+                    maybeNotifyReconnect(name)
+                }
+                refreshDevices()
+            }
+        } else {
+            profileSet.remove(address)
+            if (wasConnected && !isAddressConnected(address)) {
+                handleTransportDisconnected(device, "$profileLabel profile disconnected")
+            } else {
+                refreshDevices()
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleTransportDisconnected(device: BluetoothDevice, transportLabel: String) {
+        val address = device.address
+        val name = safeDeviceName(device)
+        val wasManual = manuallyDisconnectedAddresses.contains(address)
+
+        scope.launch {
+            if (!wasManual) {
+                repository.recordConnectionEvent(
+                    deviceAddress = address,
+                    deviceName = name,
+                    eventType = "Disconnected",
+                    detail = transportLabel,
+                    rssiDbm = liveRssiMap[address]
+                )
+                val settings = repository.settings.first()
+                if (settings.notifyOnDisconnect) {
+                    NotificationHelper.postConnectionAlert(
+                        context,
+                        "Bluetooth Disconnected",
+                        "$name lost connection ($transportLabel)"
+                    )
+                }
+                refreshDevices()
+                if (settings.autoReconnectEnabled) {
+                    scheduleAutoReconnect(resetAttempts = false)
+                }
+            } else {
+                refreshDevices()
+            }
+        }
+    }
+
+    private suspend fun maybeNotifyReconnect(deviceName: String) {
+        val settings = repository.settings.first()
+        if (settings.notifyOnReconnect) {
+            NotificationHelper.postConnectionAlert(
+                context,
+                "Bluetooth Connected",
+                "$deviceName is connected"
+            )
+        }
+    }
+
+    /**
+     * Bounded exponential backoff auto-reconnect (4s -> 10s -> 25s -> 60s, max 4 attempts)
+     * to avoid excessive battery drain and unnecessary repeated connection loops.
+     */
+    private fun scheduleAutoReconnect(resetAttempts: Boolean) {
+        autoReconnectJob?.cancel()
+        if (resetAttempts) {
+            _state.update { it.copy(reconnectAttempt = 0) }
+        }
+        autoReconnectJob = scope.launch {
+            val settings = repository.settings.first()
+            if (!settings.autoReconnectEnabled) return@launch
+            if (!hasScanAndConnectPermissions() || adapter == null || !adapter.isEnabled) return@launch
+            if (_state.value.activeDevice != null) return@launch
+
+            val candidate = repository.rememberedDevices.first()
+                .firstOrNull { it.isTrustedAutoReconnect && !manuallyDisconnectedAddresses.contains(it.address) }
+                ?: return@launch
+
+            val delays = longArrayOf(4_000L, 10_000L, 25_000L, 60_000L)
+            for (index in delays.indices) {
+                if (!isActive || !adapter.isEnabled) break
+                if (_state.value.activeDevice != null) break
+                if (manuallyDisconnectedAddresses.contains(candidate.address)) break
+
+                _state.update {
+                    it.copy(
+                        reconnectAttempt = index + 1,
+                        connectionStatus = BluetoothConnectionStatus.RECONNECTING
+                    )
+                }
+                delay(delays[index])
+
+                if (!isActive || !adapter.isEnabled || _state.value.activeDevice != null) break
+                if (manuallyDisconnectedAddresses.contains(candidate.address)) break
+
+                connectDevice(candidate.address)
+                delay(CONNECTION_TIMEOUT_MS + 1000L)
+                if (isAddressConnected(candidate.address)) {
+                    _state.update { it.copy(reconnectAttempt = 0) }
+                    return@launch
+                }
+            }
+            _state.update { it.copy(reconnectAttempt = 0) }
+            refreshDevices()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectBleGatt(device: BluetoothDevice) {
+        val address = device.address
+        if (gattClients.containsKey(address)) return
+        try {
+            val gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            } else {
+                device.connectGatt(context, false, gattCallback)
+            }
+            if (gatt != null) {
+                gattClients[address] = gatt
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun closeGattClient(address: String) {
+        gattClients.remove(address)?.let { gatt ->
+            try {
+                gatt.disconnect()
+                gatt.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openPersistentRfcommLink(device: BluetoothDevice) {
+        val address = device.address
+        if (rfcommSockets.containsKey(address)) return
+        try {
+            val socket = device.createRfcommSocketToServiceRecord(VIVA_RFCOMM_UUID)
+            socket.connect()
+            rfcommSockets[address] = socket
+            aclConnectedAddresses.add(address)
+            rfcommJobs[address] = scope.launch {
+                try {
+                    val buffer = ByteArray(256)
+                    val input = socket.inputStream
+                    while (isActive) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                    }
+                } catch (_: IOException) {
+                } finally {
+                    closeRfcommSocket(address)
+                    if (!isAddressConnected(address)) {
+                        handleTransportDisconnected(device, "Companion RFCOMM link closed")
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Peer may not run VIVA RFCOMM service (e.g. standard headset/watch); HFP/BLE handles it
+        }
+    }
+
+    private fun closeRfcommSocket(address: String) {
+        rfcommJobs.remove(address)?.cancel()
+        rfcommSockets.remove(address)?.let { socket ->
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun startRssiPollingIfNeeded() {
+        if (rssiPollJob?.isActive == true) return
+        rssiPollJob = scope.launch {
+            while (isActive && gattClients.isNotEmpty()) {
+                delay(6_000L)
+                if (!hasScanAndConnectPermissions()) break
+                gattClients.values.forEach { gatt ->
+                    try {
+                        @SuppressLint("MissingPermission")
+                        gatt.readRemoteRssi()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     private fun handleIncomingVivaSocket(socket: BluetoothSocket) {
         try {
             val input = socket.inputStream.bufferedReader()
@@ -559,6 +1211,12 @@ class VivaBluetoothManager(
                 val remote = socket.remoteDevice
                 scope.launch {
                     persistDevice(remote, qrVerified = true, connectedNow = true)
+                    repository.recordConnectionEvent(
+                        deviceAddress = remote.address,
+                        deviceName = safeDeviceName(remote),
+                        eventType = "Paired",
+                        detail = "QR token verified over Bluetooth"
+                    )
                     postBanner("QR session verified with ${safeDeviceName(remote)}")
                     refreshDevices()
                 }
@@ -592,173 +1250,42 @@ class VivaBluetoothManager(
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun tryRfcommConnect(device: BluetoothDevice): Boolean {
+    private fun tryConnectProfile(proxy: BluetoothProfile?, device: BluetoothDevice): Boolean {
+        if (proxy == null) return false
         return try {
-            val socket = device.createRfcommSocketToServiceRecord(VIVA_RFCOMM_UUID)
-            socket.connect()
-            socket.close()
-            true
+            val connectMethod = proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
+            connectMethod.invoke(proxy, device) as? Boolean ?: false
         } catch (_: Exception) {
             false
         }
     }
 
-    fun openSystemBluetoothSettings() {
-        val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        context.startActivity(intent)
-    }
-
-    fun refreshDevices() {
-        scope.launch {
-            val savedList = repository.rememberedDevices.first()
-            val savedMap = savedList.associateBy { it.address }
-
-            if (!hasScanAndConnectPermissions() || adapter == null) {
-                val fallbackPaired = savedList.map { entity ->
-                    BluetoothDeviceUi(
-                        address = entity.address,
-                        originalName = entity.originalName,
-                        customAlias = entity.customAlias,
-                        deviceType = entity.deviceType,
-                        isBonded = true,
-                        isConnected = false,
-                        isHfpConnected = false,
-                        supportsHfp = entity.supportsHfp,
-                        rssiDbm = entity.lastRssi,
-                        batteryLevel = entity.lastBatteryLevel,
-                        lastConnectedAt = entity.lastConnectedAt,
-                        isTrustedAutoReconnect = entity.isTrustedAutoReconnect,
-                        isQrVerified = entity.isQrVerified
-                    )
-                }
-                _state.update {
-                    it.copy(
-                        pairedDevices = fallbackPaired,
-                        discoveredDevices = emptyList(),
-                        connectionStatus = BluetoothConnectionStatus.DISCONNECTED,
-                        activeDevice = null
-                    )
-                }
-                return@launch
-            }
-
-            @SuppressLint("MissingPermission")
-            val bondedSet = try {
-                adapter.bondedDevices.orEmpty()
-            } catch (_: SecurityException) {
-                emptySet()
-            }
-
-            @SuppressLint("MissingPermission")
-            val proxyConnected = try {
-                headsetProxy?.connectedDevices.orEmpty().map { it.address }.toSet()
-            } catch (_: Exception) {
-                emptySet()
-            }
-            hfpConnectedAddresses.addAll(proxyConnected)
-
-            val pairedUis = bondedSet.map { device ->
-                val saved = savedMap[device.address]
-                buildDeviceUi(device, savedEntity = saved)
-            }.sortedWith(
-                compareByDescending<BluetoothDeviceUi> { it.isConnected }
-                    .thenByDescending { it.lastConnectedAt ?: 0L }
-                    .thenBy { it.displayName.lowercase() }
-            )
-
-            val active = pairedUis.firstOrNull { it.isConnected }
-            val status = when {
-                active != null && active.isHfpConnected -> BluetoothConnectionStatus.CONNECTED
-                active != null -> BluetoothConnectionStatus.CONNECTED
-                pairedUis.isNotEmpty() -> BluetoothConnectionStatus.BONDED_IDLE
-                else -> BluetoothConnectionStatus.DISCONNECTED
-            }
-
-            val discoveredUis = discoveredMap.values
-                .filter { disc -> bondedSet.none { it.address == disc.address } }
-                .sortedByDescending { it.rssiDbm ?: -120 }
-
-            _state.update {
-                it.copy(
-                    isBluetoothEnabled = adapter.isEnabled,
-                    pairedDevices = pairedUis,
-                    discoveredDevices = discoveredUis,
-                    activeDevice = active,
-                    connectionStatus = status
-                )
-            }
-
-            updateForegroundServiceStatus(active)
+    private fun tryDisconnectProfile(proxy: BluetoothProfile?, device: BluetoothDevice): Boolean {
+        if (proxy == null) return false
+        return try {
+            val method = proxy.javaClass.getMethod("disconnect", BluetoothDevice::class.java)
+            method.invoke(proxy, device) as? Boolean ?: false
+        } catch (_: Exception) {
+            false
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun handleConnectionChange(
-        device: BluetoothDevice,
-        isConnected: Boolean,
-        isHfp: Boolean,
-        wasConnected: Boolean
-    ) {
-        val address = device.address
-        val name = safeDeviceName(device)
-        if (isConnected) {
-            val alreadyConnected = connectedAddresses.contains(address)
-            connectedAddresses.add(address)
-            if (isHfp) hfpConnectedAddresses.add(address)
-            val battery = readBatteryLevel(device)
-            if (battery != null) liveBatteryMap[address] = battery
-            scope.launch {
-                persistDevice(device, qrVerified = false, connectedNow = true)
-                val settings = repository.settings.first()
-                if (!alreadyConnected && settings.notifyOnReconnect) {
-                    NotificationHelper.postConnectionAlert(
-                        context,
-                        "Bluetooth Connected",
-                        "$name is connected${if (isHfp) " via HFP calling" else ""}"
-                    )
-                }
-                refreshDevices()
-            }
-        } else {
-            if (isHfp) hfpConnectedAddresses.remove(address)
-            if (!isHfp || !hfpConnectedAddresses.contains(address)) {
-                connectedAddresses.remove(address)
-            }
-            scope.launch {
-                val settings = repository.settings.first()
-                if (wasConnected && settings.notifyOnDisconnect) {
-                    NotificationHelper.postConnectionAlert(
-                        context,
-                        "Bluetooth Disconnected",
-                        "$name lost connection"
-                    )
-                }
-                refreshDevices()
-                if (settings.autoReconnectEnabled) {
-                    scheduleAutoReconnect()
-                }
-            }
-        }
+    private fun isAddressConnected(address: String): Boolean {
+        return hfpConnectedAddresses.contains(address) ||
+            a2dpConnectedAddresses.contains(address) ||
+            bleConnectedAddresses.contains(address) ||
+            aclConnectedAddresses.contains(address) ||
+            rfcommSockets.containsKey(address)
     }
 
-    private fun scheduleAutoReconnect() {
-        autoReconnectJob?.cancel()
-        autoReconnectJob = scope.launch {
-            delay(4000)
-            val settings = repository.settings.first()
-            if (!settings.autoReconnectEnabled) return@launch
-            if (!hasScanAndConnectPermissions() || adapter == null || !adapter.isEnabled) return@launch
-            if (connectedAddresses.isNotEmpty() || hfpConnectedAddresses.isNotEmpty()) return@launch
-
-            val trusted = repository.rememberedDevices.first()
-                .firstOrNull { it.isTrustedAutoReconnect && it.supportsHfp }
-                ?: return@launch
-
-            connectDevice(trusted.address)
-        }
+    private fun clearAllLiveTransports() {
+        aclConnectedAddresses.clear()
+        hfpConnectedAddresses.clear()
+        a2dpConnectedAddresses.clear()
+        bleConnectedAddresses.clear()
+        gattClients.keys.toList().forEach { closeGattClient(it) }
+        rfcommSockets.keys.toList().forEach { closeRfcommSocket(it) }
+        rssiPollJob?.cancel()
     }
 
     @SuppressLint("MissingPermission")
@@ -770,7 +1297,7 @@ class VivaBluetoothManager(
     ) {
         val existing = repository.getDevice(device.address)
         val name = overrideName?.takeIf { it.isNotBlank() } ?: safeDeviceName(device)
-        val battery = readBatteryLevel(device) ?: existing?.lastBatteryLevel
+        val battery = readBatteryLevel(device) ?: liveBatteryMap[device.address] ?: existing?.lastBatteryLevel
         val rssi = liveRssiMap[device.address] ?: existing?.lastRssi
         repository.upsertDevice(
             DeviceEntity(
@@ -778,6 +1305,7 @@ class VivaBluetoothManager(
                 originalName = name,
                 customAlias = existing?.customAlias,
                 deviceType = classifyDeviceType(device),
+                transportType = classifyTransport(device),
                 isTrustedAutoReconnect = existing?.isTrustedAutoReconnect ?: true,
                 supportsHfp = supportsHfp(device) || (existing?.supportsHfp == true),
                 lastConnectedAt = if (connectedNow) System.currentTimeMillis() else existing?.lastConnectedAt,
@@ -796,8 +1324,13 @@ class VivaBluetoothManager(
     ): BluetoothDeviceUi {
         val address = device.address
         val isHfp = hfpConnectedAddresses.contains(address)
-        val isConn = isHfp || connectedAddresses.contains(address)
-        val battery = if (isConn) readBatteryLevel(device) ?: liveBatteryMap[address] else savedEntity?.lastBatteryLevel
+        val isBle = bleConnectedAddresses.contains(address)
+        val isConn = isAddressConnected(address)
+        val battery = if (isConn) {
+            liveBatteryMap[address] ?: readBatteryLevel(device)
+        } else {
+            savedEntity?.lastBatteryLevel
+        }
         val rssi = rssiOverride ?: liveRssiMap[address] ?: savedEntity?.lastRssi
 
         return BluetoothDeviceUi(
@@ -805,10 +1338,12 @@ class VivaBluetoothManager(
             originalName = safeDeviceName(device),
             customAlias = savedEntity?.customAlias,
             deviceType = savedEntity?.deviceType ?: classifyDeviceType(device),
+            transportType = savedEntity?.transportType ?: classifyTransport(device),
             isBonded = device.bondState == BluetoothDevice.BOND_BONDED,
             isBonding = device.bondState == BluetoothDevice.BOND_BONDING,
             isConnected = isConn,
             isHfpConnected = isHfp,
+            isBleConnected = isBle,
             supportsHfp = supportsHfp(device) || (savedEntity?.supportsHfp == true),
             rssiDbm = rssi,
             batteryLevel = battery,
@@ -842,7 +1377,16 @@ class VivaBluetoothManager(
             }
             BluetoothClass.Device.Major.PHONE -> "Smartphone"
             BluetoothClass.Device.Major.COMPUTER -> "Computer"
-            else -> "Bluetooth Device"
+            else -> if (device.type == BluetoothDevice.DEVICE_TYPE_LE) "BLE Companion" else "Bluetooth Device"
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun classifyTransport(device: BluetoothDevice): String {
+        return when (device.type) {
+            BluetoothDevice.DEVICE_TYPE_LE -> "BLE"
+            BluetoothDevice.DEVICE_TYPE_DUAL -> "Dual (Classic + BLE)"
+            else -> "Classic"
         }
     }
 
@@ -869,26 +1413,36 @@ class VivaBluetoothManager(
         }
     }
 
-    private fun bindHeadsetProxy() {
-        if (headsetProxy != null || adapter == null || !adapter.isEnabled || !hasScanAndConnectPermissions()) return
+    private fun bindProfileProxies() {
+        if (adapter == null || !adapter.isEnabled || !hasScanAndConnectPermissions()) return
         try {
-            adapter.getProfileProxy(context, profileListener, BluetoothProfile.HEADSET)
+            if (headsetProxy == null) {
+                adapter.getProfileProxy(context, profileListener, BluetoothProfile.HEADSET)
+            }
+            if (a2dpProxy == null) {
+                adapter.getProfileProxy(context, profileListener, BluetoothProfile.A2DP)
+            }
         } catch (_: Exception) {
         }
     }
 
     private fun updateForegroundServiceStatus(active: BluetoothDeviceUi?) {
         val serviceIntent = Intent(context, VivaBluetoothService::class.java)
-        if (active != null && hasScanAndConnectPermissions()) {
-            serviceIntent.putExtra(
-                VivaBluetoothService.EXTRA_STATUS_TEXT,
-                "Connected to ${active.displayName}${if (active.isHfpConnected) " (HFP)" else ""}"
-            )
+        val btOn = adapter?.isEnabled == true && hasScanAndConnectPermissions()
+        val reconnecting = _state.value.reconnectAttempt > 0
+
+        if (btOn && (active != null || reconnecting)) {
+            val statusText = when {
+                active != null -> "Connected to ${active.displayName}"
+                reconnecting -> "Reconnecting to companion device (attempt ${_state.value.reconnectAttempt})..."
+                else -> "Monitoring Bluetooth companion link"
+            }
+            serviceIntent.putExtra(VivaBluetoothService.EXTRA_STATUS_TEXT, statusText)
             try {
                 ContextCompat.startForegroundService(context, serviceIntent)
             } catch (_: Exception) {
             }
-        } else {
+        } else if (!btOn || (!reconnecting && active == null)) {
             try {
                 context.stopService(serviceIntent)
             } catch (_: Exception) {
@@ -916,6 +1470,8 @@ class VivaBluetoothManager(
     fun release() {
         stopQrServerSession()
         autoReconnectJob?.cancel()
+        activeConnectJob?.cancel()
+        clearAllLiveTransports()
         if (receiverRegistered) {
             try {
                 context.unregisterReceiver(btReceiver)
@@ -923,12 +1479,14 @@ class VivaBluetoothManager(
             }
             receiverRegistered = false
         }
-        headsetProxy?.let { proxy ->
-            adapter?.closeProfileProxy(BluetoothProfile.HEADSET, proxy)
-        }
+        headsetProxy?.let { adapter?.closeProfileProxy(BluetoothProfile.HEADSET, it) }
+        a2dpProxy?.let { adapter?.closeProfileProxy(BluetoothProfile.A2DP, it) }
     }
 
     companion object {
+        private const val CONNECTION_TIMEOUT_MS = 12_000L
         val VIVA_RFCOMM_UUID: UUID = UUID.fromString("8a2b1c40-9c74-4e3f-9d1a-5c78f2e109b4")
+        val BATTERY_SERVICE_UUID: UUID = UUID.fromString("0000180F-0000-1000-8000-00805f9b34fb")
+        val BATTERY_LEVEL_CHAR_UUID: UUID = UUID.fromString("00002A19-0000-1000-8000-00805f9b34fb")
     }
 }

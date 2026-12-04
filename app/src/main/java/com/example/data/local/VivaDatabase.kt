@@ -6,8 +6,12 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [DeviceEntity::class, FavoriteContactEntity::class],
-    version = 1,
+    entities = [
+        DeviceEntity::class,
+        SavedContactEntity::class,
+        ConnectionHistoryEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class VivaDatabase : RoomDatabase() {
@@ -23,7 +27,10 @@ abstract class VivaDatabase : RoomDatabase() {
                     context.applicationContext,
                     VivaDatabase::class.java,
                     "viva_bluetooth.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

@@ -26,12 +26,27 @@ interface VivaDao {
     @Query("DELETE FROM remembered_devices WHERE address = :address")
     suspend fun deleteDevice(address: String)
 
-    @Query("SELECT * FROM favorite_contacts ORDER BY displayName ASC")
-    fun observeFavorites(): Flow<List<FavoriteContactEntity>>
+    @Query("SELECT * FROM saved_contacts ORDER BY isFavorite DESC, displayName ASC")
+    fun observeSavedContacts(): Flow<List<SavedContactEntity>>
+
+    @Query("SELECT * FROM saved_contacts WHERE contactKey = :contactKey LIMIT 1")
+    suspend fun getSavedContact(contactKey: String): SavedContactEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun addFavorite(favorite: FavoriteContactEntity)
+    suspend fun upsertSavedContact(contact: SavedContactEntity)
 
-    @Query("DELETE FROM favorite_contacts WHERE contactKey = :contactKey")
-    suspend fun removeFavorite(contactKey: String)
+    @Query("UPDATE saved_contacts SET isFavorite = :isFavorite WHERE contactKey = :contactKey")
+    suspend fun setSavedContactFavorite(contactKey: String, isFavorite: Boolean)
+
+    @Query("DELETE FROM saved_contacts WHERE contactKey = :contactKey")
+    suspend fun deleteSavedContact(contactKey: String)
+
+    @Query("SELECT * FROM connection_history ORDER BY timestamp DESC LIMIT :limit")
+    fun observeConnectionHistory(limit: Int = 25): Flow<List<ConnectionHistoryEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertConnectionEvent(event: ConnectionHistoryEntity)
+
+    @Query("DELETE FROM connection_history")
+    suspend fun clearConnectionHistory()
 }

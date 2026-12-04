@@ -9,6 +9,7 @@ data class DeviceEntity(
     val originalName: String,
     val customAlias: String? = null,
     val deviceType: String = "Bluetooth Device",
+    val transportType: String = "CLASSIC",
     val isTrustedAutoReconnect: Boolean = true,
     val supportsHfp: Boolean = false,
     val lastConnectedAt: Long? = null,

@@ -40,9 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -56,7 +54,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.VivaViewModel
-import com.example.ui.components.ActiveCallBanner
 import com.example.ui.components.BluetoothPairingPromptDialog
 import com.example.ui.navigation.ContactsRoute
 import com.example.ui.navigation.DialerRoute
@@ -64,7 +61,6 @@ import com.example.ui.navigation.FindPhoneRoute
 import com.example.ui.navigation.HomeRoute
 import com.example.ui.navigation.PairingRoute
 import com.example.ui.navigation.RecentsRoute
-import com.example.ui.screens.ActiveCallScreen
 import com.example.ui.screens.ContactsScreen
 import com.example.ui.screens.DialerScreen
 import com.example.ui.screens.FindPhoneScreen
@@ -86,7 +82,7 @@ private val topNavItems = listOf(
     TopNavItem(ContactsRoute, "Contacts", Icons.Rounded.Contacts, Icons.Outlined.Contacts, "nav_contacts"),
     TopNavItem(DialerRoute, "Dialer", Icons.Rounded.Dialpad, Icons.Outlined.Dialpad, "nav_dialer"),
     TopNavItem(RecentsRoute, "Recents", Icons.Rounded.History, Icons.Outlined.History, "nav_recents"),
-    TopNavItem(FindPhoneRoute, "Find Phone", Icons.Rounded.Radar, Icons.Outlined.Radar, "nav_find_phone")
+    TopNavItem(FindPhoneRoute, "Find Device", Icons.Rounded.Radar, Icons.Outlined.Radar, "nav_find_phone")
 )
 
 class MainActivity : ComponentActivity() {
@@ -94,33 +90,19 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val initialDialNumber = intent?.data?.schemeSpecificPart
-
         setContent {
             val viewModel: VivaViewModel = viewModel()
             val settings by viewModel.settings.collectAsStateWithLifecycle()
 
-            LaunchedEffect(initialDialNumber) {
-                if (!initialDialNumber.isNullOrBlank()) {
-                    viewModel.setDialerNumber(initialDialNumber)
-                }
-            }
-
             VivaBluetoothTheme(themeMode = settings.themeMode) {
-                VivaMainShell(
-                    viewModel = viewModel,
-                    startOnDialer = !initialDialNumber.isNullOrBlank()
-                )
+                VivaMainShell(viewModel = viewModel)
             }
         }
     }
 }
 
 @Composable
-private fun VivaMainShell(
-    viewModel: VivaViewModel,
-    startOnDialer: Boolean
-) {
+private fun VivaMainShell(viewModel: VivaViewModel) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
@@ -128,17 +110,16 @@ private fun VivaMainShell(
     val bluetoothState by viewModel.bluetoothState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val rememberedDevices by viewModel.rememberedDevices.collectAsStateWithLifecycle()
-    val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
+    val savedContacts by viewModel.savedContacts.collectAsStateWithLifecycle()
+    val connectionHistory by viewModel.connectionHistory.collectAsStateWithLifecycle()
     val callFeedback by viewModel.callFeedback.collectAsStateWithLifecycle()
     val findPhoneState by viewModel.findPhoneState.collectAsStateWithLifecycle()
     val contactsState by viewModel.contactsState.collectAsStateWithLifecycle()
     val recentsState by viewModel.recentsState.collectAsStateWithLifecycle()
     val dialerNumber by viewModel.dialerNumber.collectAsStateWithLifecycle()
     val dialerMatchedName by viewModel.dialerMatchedName.collectAsStateWithLifecycle()
-    val isDefaultDialer by viewModel.isDefaultDialer.collectAsStateWithLifecycle()
     val qrState by viewModel.qrState.collectAsStateWithLifecycle()
 
-    var showFullCallOverlay by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val multiPermissionLauncher = rememberLauncherForActivityResult(
@@ -153,10 +134,12 @@ private fun VivaMainShell(
         viewModel.refreshPermissionsAndData()
     }
 
-    val defaultDialerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) {
-        viewModel.refreshPermissionsAndData()
+    val pickContactLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickContact()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.addPickedContactFromUri(uri)
+        }
     }
 
     fun requestBluetoothAndCorePermissions() {
@@ -175,19 +158,16 @@ private fun VivaMainShell(
         multiPermissionLauncher.launch(perms)
     }
 
-    fun requestContactsAndCallPermissions() {
-        val perms = buildList {
-            add(Manifest.permission.READ_CONTACTS)
-            add(Manifest.permission.CALL_PHONE)
-            add(Manifest.permission.READ_PHONE_STATE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                add(Manifest.permission.ANSWER_PHONE_CALLS)
-            }
-        }.toTypedArray()
-        multiPermissionLauncher.launch(perms)
+    fun requestContactsPermissions() {
+        multiPermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.CALL_PHONE
+            )
+        )
     }
 
-    fun requestCallLogAndCallPermissions() {
+    fun requestCallLogPermissions() {
         multiPermissionLauncher.launch(
             arrayOf(
                 Manifest.permission.READ_CALL_LOG,
@@ -202,26 +182,6 @@ private fun VivaMainShell(
             snackbarHostState.showSnackbar(msg)
             viewModel.clearCallFeedback()
         }
-    }
-
-    LaunchedEffect(activeCall) {
-        if (activeCall == null) {
-            showFullCallOverlay = false
-        }
-    }
-
-    if (showFullCallOverlay && activeCall != null) {
-        ActiveCallScreen(
-            callState = activeCall!!,
-            onAnswer = { viewModel.answerCall() },
-            onReject = { viewModel.rejectCall() },
-            onEndCall = { viewModel.endCall() },
-            onToggleMute = { viewModel.toggleMute() },
-            onSelectAudioRoute = { viewModel.setAudioRoute(it) },
-            onDtmfDigit = { viewModel.playInCallDtmf(it) },
-            onMinimize = { showFullCallOverlay = false }
-        )
-        return
     }
 
     val isPairingScreen = currentDestination?.hasRoute<PairingRoute>() == true
@@ -290,47 +250,32 @@ private fun VivaMainShell(
                 }
 
                 Column(modifier = Modifier.fillMaxSize()) {
-                    ActiveCallBanner(
-                        callState = activeCall,
-                        onOpenCallUi = { showFullCallOverlay = true },
-                        onAnswer = { viewModel.answerCall() },
-                        onHangupOrReject = {
-                            if (activeCall?.phase == com.example.telecom.CallPhase.RINGING) {
-                                viewModel.rejectCall()
-                            } else {
-                                viewModel.endCall()
-                            }
-                        }
-                    )
-
                     NavHost(
                         navController = navController,
-                        startDestination = if (startOnDialer) DialerRoute else HomeRoute,
+                        startDestination = HomeRoute,
                         modifier = Modifier.fillMaxSize()
                     ) {
                         composable<HomeRoute> {
                             HomeScreen(
                                 bluetoothState = bluetoothState,
                                 settings = settings,
-                                rememberedDevices = rememberedDevices,
+                                savedContacts = savedContacts,
+                                connectionHistory = connectionHistory,
                                 findPhoneState = findPhoneState,
-                                isDefaultDialer = isDefaultDialer,
                                 onRequestBluetoothPermissions = { requestBluetoothAndCorePermissions() },
                                 onEnableBluetooth = {
                                     enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
                                 },
+                                onManualReconnect = { viewModel.manualReconnect() },
+                                onDisconnectDevice = { viewModel.bluetoothManager.disconnectDevice(it) },
+                                onClearBtBanner = { viewModel.bluetoothManager.clearBanner() },
                                 onOpenPairing = { navController.navigate(PairingRoute) },
                                 onNavigateDialer = { navigateTopLevel(DialerRoute) },
                                 onNavigateContacts = { navigateTopLevel(ContactsRoute) },
                                 onNavigateRecents = { navigateTopLevel(RecentsRoute) },
                                 onNavigateFindPhone = { navigateTopLevel(FindPhoneRoute) },
-                                onConnectDevice = { viewModel.bluetoothManager.connectDevice(it) },
-                                onDisconnectDevice = { viewModel.bluetoothManager.disconnectDevice(it) },
-                                onRequestDefaultDialer = {
-                                    viewModel.createDefaultDialerIntent()?.let {
-                                        defaultDialerLauncher.launch(it)
-                                    }
-                                },
+                                onDialSavedContact = { viewModel.dialThroughPhone(it) },
+                                onClearHistory = { viewModel.clearConnectionHistory() },
                                 onThemeModeChange = { viewModel.setThemeMode(it) },
                                 onAutoReconnectChange = { viewModel.setAutoReconnect(it) },
                                 onNotifyDisconnectChange = { viewModel.setNotifyOnDisconnect(it) },
@@ -341,11 +286,19 @@ private fun VivaMainShell(
                         composable<ContactsRoute> {
                             ContactsScreen(
                                 state = contactsState,
-                                onRequestContactsPermission = { requestContactsAndCallPermissions() },
+                                savedContacts = savedContacts,
+                                onRequestContactsPermission = { requestContactsPermissions() },
+                                onPickContactFromSystem = { pickContactLauncher.launch(null) },
                                 onQueryChange = { viewModel.updateContactQuery(it) },
                                 onFilterChange = { viewModel.setContactsFilter(it) },
-                                onToggleFavorite = { viewModel.toggleFavoriteContact(it) },
-                                onCallContact = { viewModel.placeCall(it) }
+                                onSavePersonalizedContact = { contact, fav ->
+                                    viewModel.savePersonalizedContact(contact, fav)
+                                },
+                                onToggleSavedFavorite = { key, currentFav ->
+                                    viewModel.toggleSavedContactFavorite(key, currentFav)
+                                },
+                                onRemoveSavedContact = { viewModel.removeSavedContact(it) },
+                                onDialContact = { viewModel.dialThroughPhone(it) }
                             )
                         }
 
@@ -357,16 +310,16 @@ private fun VivaMainShell(
                                 onDigitPress = { viewModel.appendDialerDigit(it) },
                                 onDeleteDigit = { viewModel.deleteLastDialerDigit() },
                                 onClearNumber = { viewModel.clearDialerNumber() },
-                                onPlaceCall = { viewModel.placeCall(it) }
+                                onPlaceCall = { viewModel.dialThroughPhone(it) }
                             )
                         }
 
                         composable<RecentsRoute> {
                             RecentsScreen(
                                 state = recentsState,
-                                onRequestCallLogPermission = { requestCallLogAndCallPermissions() },
+                                onRequestCallLogPermission = { requestCallLogPermissions() },
                                 onFilterChange = { viewModel.setRecentsFilter(it) },
-                                onRedial = { viewModel.placeCall(it) }
+                                onRedial = { viewModel.dialThroughPhone(it) }
                             )
                         }
 
@@ -382,7 +335,7 @@ private fun VivaMainShell(
                                 onToggleVibrateOption = { viewModel.setFindPhoneVibrate(it) },
                                 onToggleDisconnectAlert = { viewModel.setNotifyOnDisconnect(it) },
                                 onToggleReconnectAlert = { viewModel.setNotifyOnReconnect(it) },
-                                onMeasureSignalScan = { viewModel.bluetoothManager.startDiscovery() }
+                                onMeasureSignalScan = { viewModel.refreshLiveSignal() }
                             )
                         }
 
@@ -399,6 +352,7 @@ private fun VivaMainShell(
                                 onPairDevice = { viewModel.bluetoothManager.pairDevice(it) },
                                 onConnectDevice = { viewModel.bluetoothManager.connectDevice(it) },
                                 onDisconnectDevice = { viewModel.bluetoothManager.disconnectDevice(it) },
+                                onManualReconnect = { viewModel.manualReconnect() },
                                 onForgetDevice = { viewModel.bluetoothManager.forgetDevice(it) },
                                 onRenameDevice = { addr, alias -> viewModel.bluetoothManager.renameDevice(addr, alias) },
                                 onToggleAutoReconnectDevice = { addr, trusted ->

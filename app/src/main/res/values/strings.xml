@@ -4,7 +4,7 @@
     <string name="nav_contacts">Contacts</string>
     <string name="nav_dialer">Dialer</string>
     <string name="nav_recents">Recents</string>
-    <string name="nav_find_phone">Find Phone</string>
+    <string name="nav_find_phone">Find Device</string>
 
     <string name="pairing_title">Bluetooth &amp; QR Connect</string>
     <string name="pairing_tab_scan">Scan QR</string>
@@ -12,26 +12,16 @@
     <string name="pairing_tab_nearby">Nearby</string>
     <string name="pairing_tab_devices">My Devices</string>
 
-    <string name="find_phone_title">Find My Phone</string>
+    <string name="find_phone_title">Find My Device</string>
     <string name="find_phone_ring_btn">Ring Phone</string>
     <string name="find_phone_stop_btn">Stop Alarm</string>
     <string name="find_phone_flashlight">Blink Flashlight</string>
     <string name="find_phone_vibrate">Vibrate Alert</string>
 
-    <string name="dialer_call">Call</string>
+    <string name="dialer_call">Dial on Phone</string>
     <string name="dialer_clear">Clear</string>
     <string name="dialer_backspace">Backspace</string>
     <string name="dialer_enter_number">Enter number</string>
 
-    <string name="call_answer">Answer</string>
-    <string name="call_reject">Reject</string>
-    <string name="call_end">End Call</string>
-    <string name="call_mute">Mute</string>
-    <string name="call_unmute">Unmute</string>
-    <string name="call_bluetooth">Bluetooth</string>
-    <string name="call_speaker">Speaker</string>
-    <string name="call_earpiece">Phone</string>
-
     <string name="permission_grant">Grant Access</string>
-    <string name="set_default_dialer">Enable Full In-Call UI</string>
 </resources>

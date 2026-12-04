@@ -13,88 +13,182 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.SavedContactEntity
 import com.example.data.phone.ContactItem
 import com.example.ui.ContactsFilter
 import com.example.ui.ContactsUiState
+import com.example.ui.components.ContactPhotoAvatar
 import com.example.ui.components.PermissionActionCard
+import com.example.ui.components.WatchGradientCard
 import com.example.ui.theme.LocalVivaColors
-import kotlin.math.abs
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContactsScreen(
     state: ContactsUiState,
+    savedContacts: List<SavedContactEntity>,
     onRequestContactsPermission: () -> Unit,
+    onPickContactFromSystem: () -> Unit,
     onQueryChange: (String) -> Unit,
     onFilterChange: (ContactsFilter) -> Unit,
-    onToggleFavorite: (ContactItem) -> Unit,
-    onCallContact: (String) -> Unit
+    onSavePersonalizedContact: (ContactItem, Boolean) -> Unit,
+    onToggleSavedFavorite: (String, Boolean) -> Unit,
+    onRemoveSavedContact: (String) -> Unit,
+    onDialContact: (String) -> Unit
 ) {
     val vivaColors = LocalVivaColors.current
+    var showPhonePickerSheet by rememberSaveable { mutableStateOf(false) }
+
+    val savedKeys = remember(savedContacts) { savedContacts.map { it.contactKey }.toSet() }
+    val displayedSaved = remember(savedContacts, state.filter, state.query) {
+        val q = state.query.trim().lowercase()
+        savedContacts.filter { saved ->
+            val matchFilter = state.filter == ContactsFilter.ALL || saved.isFavorite
+            val matchQuery = q.isEmpty() ||
+                saved.displayName.lowercase().contains(q) ||
+                saved.phoneNumber.contains(q)
+            matchFilter && matchQuery
+        }
+    }
 
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
     ) {
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 640.dp)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .widthIn(max = 640.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = "SMARTWATCH CONTACTS",
-                style = MaterialTheme.typography.labelMedium,
-                color = vivaColors.signalAccent
-            )
-            Text(
-                text = "Contacts",
-                style = MaterialTheme.typography.headlineLarge
-            )
-            Spacer(modifier = Modifier.height(12.dp))
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "PRIVATE LOCAL DIRECTORY",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = vivaColors.signalAccent
+                        )
+                        Text(
+                            text = "Personalized Contacts",
+                            style = MaterialTheme.typography.headlineLarge
+                        )
+                    }
+                }
+            }
 
-            if (!state.hasPermission) {
-                PermissionActionCard(
-                    icon = Icons.Rounded.Contacts,
-                    title = "Contacts Permission Required",
-                    description = "Grant access to your phone contacts to search, star favorites, and place one-tap calls.",
-                    buttonLabel = "Allow Contacts",
-                    testTag = "grant_contacts_permission_btn",
-                    onActionClick = onRequestContactsPermission
-                )
-            } else {
+            // Local privacy badge + Add Contact buttons
+            item {
+                WatchGradientCard {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = vivaColors.connected,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Stored locally on this device only. Contacts are never uploaded to any server.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (state.hasPermission) {
+                                        showPhonePickerSheet = true
+                                    } else {
+                                        onRequestContactsPermission()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("add_from_phone_list_btn")
+                            ) {
+                                Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Add Contacts")
+                            }
+
+                            OutlinedButton(
+                                onClick = onPickContactFromSystem,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("system_pick_contact_btn")
+                            ) {
+                                Text("Pick Contact")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Search & Filter Controls
+            item {
                 OutlinedTextField(
                     value = state.query,
                     onValueChange = onQueryChange,
-                    placeholder = { Text("Search name or phone number") },
+                    placeholder = { Text("Search saved or phone contacts") },
                     leadingIcon = {
                         Icon(imageVector = Icons.Rounded.Search, contentDescription = null)
                     },
@@ -111,126 +205,280 @@ fun ContactsScreen(
                         .fillMaxWidth()
                         .testTag("contacts_search_input")
                 )
+            }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
+            item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = state.filter == ContactsFilter.ALL,
                         onClick = { onFilterChange(ContactsFilter.ALL) },
-                        label = { Text("All (${state.allContacts.size})") },
+                        label = { Text("All (${savedContacts.size})") },
                         modifier = Modifier.testTag("contacts_filter_all")
                     )
                     FilterChip(
                         selected = state.filter == ContactsFilter.FAVORITES,
                         onClick = { onFilterChange(ContactsFilter.FAVORITES) },
                         label = {
-                            val favCount = state.allContacts.count { it.isFavorite }
+                            val favCount = savedContacts.count { it.isFavorite }
                             Text("Favorites ($favCount)")
                         },
                         modifier = Modifier.testTag("contacts_filter_favorites")
                     )
                 }
+            }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                when {
-                    state.isLoading -> {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator()
-                        }
-                    }
-
-                    state.filteredContacts.isEmpty() -> {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Contacts,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(44.dp)
-                                )
-                                Text(
-                                    text = if (state.filter == ContactsFilter.FAVORITES) {
-                                        "No favorite contacts yet"
-                                    } else {
-                                        "No matching contacts found"
-                                    },
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Text(
-                                    text = "Tap the star on any contact for smartwatch quick calling.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    else -> {
-                        LazyColumn(
-                            contentPadding = PaddingValues(vertical = 6.dp),
+            // Saved Personalized Contacts Cards
+            if (displayedSaved.isEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(state.filteredContacts, key = { it.id }) { contact ->
-                                ContactRowCard(
-                                    contact = contact,
-                                    onToggleFavorite = { onToggleFavorite(contact) },
-                                    onCall = { onCallContact(contact.phoneNumber) }
+                            Icon(
+                                imageVector = Icons.Rounded.Contacts,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Text(
+                                text = if (state.filter == ContactsFilter.FAVORITES) {
+                                    "No favorite contacts yet"
+                                } else {
+                                    "No personalized contacts saved"
+                                },
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Tap 'Add Contacts' or 'Pick Contact' above to pin people from your phone contact list.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(displayedSaved, key = { "saved_${it.contactKey}" }) { saved ->
+                    PersonalizedContactCard(
+                        contact = saved,
+                        onToggleFavorite = { onToggleSavedFavorite(saved.contactKey, saved.isFavorite) },
+                        onRemove = { onRemoveSavedContact(saved.contactKey) },
+                        onDial = { onDialContact(saved.phoneNumber) }
+                    )
+                }
+            }
+
+            // Phone Directory Preview / Permission Request
+            item {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Phone Contact List",
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+
+            if (!state.hasPermission) {
+                item {
+                    PermissionActionCard(
+                        icon = Icons.Rounded.Contacts,
+                        title = "Phone Contacts Access",
+                        description = "Allow Contacts permission to browse your phone contact list and add personalized favorites, or use 'Pick Contact' above without full permission.",
+                        buttonLabel = "Allow Contacts",
+                        testTag = "grant_contacts_permission_btn",
+                        onActionClick = onRequestContactsPermission
+                    )
+                }
+            } else if (state.isLoading) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+            } else {
+                items(state.filteredPhoneContacts, key = { "phone_${it.id}" }) { contact ->
+                    val isSaved = savedKeys.contains(contact.id)
+                    PhoneDirectoryContactRow(
+                        contact = contact,
+                        isSaved = isSaved,
+                        onAddOrPin = { onSavePersonalizedContact(contact, false) },
+                        onDial = { onDialContact(contact.phoneNumber) }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showPhonePickerSheet) {
+        ModalBottomSheet(onDismissRequest = { showPhonePickerSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Select Contacts to Personalize",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                OutlinedTextField(
+                    value = state.query,
+                    onValueChange = onQueryChange,
+                    placeholder = { Text("Search phone contacts...") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                LazyColumn(
+                    modifier = Modifier.height(380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(state.filteredPhoneContacts, key = { "sheet_${it.id}" }) { contact ->
+                        val isSaved = savedKeys.contains(contact.id)
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                ContactPhotoAvatar(
+                                    name = contact.name,
+                                    photoUri = contact.photoUri,
+                                    size = 44.dp
                                 )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(contact.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(contact.phoneNumber, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        if (isSaved) onRemoveSavedContact(contact.id)
+                                        else onSavePersonalizedContact(contact, true)
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSaved) Icons.Rounded.Check else Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(if (isSaved) "Saved" else "Add")
+                                }
                             }
                         }
                     }
                 }
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }
 }
 
 @Composable
-private fun ContactRowCard(
-    contact: ContactItem,
+private fun PersonalizedContactCard(
+    contact: SavedContactEntity,
     onToggleFavorite: () -> Unit,
-    onCall: () -> Unit
+    onRemove: () -> Unit,
+    onDial: () -> Unit
 ) {
     val vivaColors = LocalVivaColors.current
-    val avatarColor = rememberAvatarColor(contact.name)
-
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-        modifier = Modifier.fillMaxWidth()
+    WatchGradientCard(
+        accentBorder = if (contact.isFavorite) vivaColors.warning.copy(alpha = 0.55f) else null
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            modifier = Modifier.padding(14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(CircleShape)
-                    .background(avatarColor.copy(alpha = 0.22f)),
-                contentAlignment = Alignment.Center
-            ) {
+            ContactPhotoAvatar(
+                name = contact.displayName,
+                photoUri = contact.photoUri,
+                size = 52.dp
+            )
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = contact.initials,
+                    text = contact.displayName,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = avatarColor
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = contact.phoneNumber,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+            IconButton(onClick = onToggleFavorite, modifier = Modifier.size(44.dp)) {
+                Icon(
+                    imageVector = if (contact.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                    contentDescription = if (contact.isFavorite) "Remove favorite" else "Favorite contact",
+                    tint = if (contact.isFavorite) vivaColors.warning else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onRemove, modifier = Modifier.size(44.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Remove from personalized contacts",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(
+                onClick = onDial,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(vivaColors.connected.copy(alpha = 0.18f))
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Call,
+                    contentDescription = "Dial ${contact.displayName} on phone",
+                    tint = vivaColors.connected
+                )
+            }
+        }
+    }
+}
 
+@Composable
+private fun PhoneDirectoryContactRow(
+    contact: ContactItem,
+    isSaved: Boolean,
+    onAddOrPin: () -> Unit,
+    onDial: () -> Unit
+) {
+    val vivaColors = LocalVivaColors.current
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            ContactPhotoAvatar(
+                name = contact.name,
+                photoUri = contact.photoUri,
+                size = 44.dp
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = contact.name,
@@ -246,43 +494,30 @@ private fun ContactRowCard(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-
             IconButton(
-                onClick = onToggleFavorite,
-                modifier = Modifier.size(48.dp)
+                onClick = onAddOrPin,
+                enabled = !isSaved,
+                modifier = Modifier.size(44.dp)
             ) {
                 Icon(
-                    imageVector = if (contact.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                    contentDescription = if (contact.isFavorite) "Remove Favorite" else "Add Favorite",
-                    tint = if (contact.isFavorite) vivaColors.warning else MaterialTheme.colorScheme.onSurfaceVariant
+                    imageVector = if (isSaved) Icons.Rounded.Check else Icons.Rounded.PersonAdd,
+                    contentDescription = if (isSaved) "Saved locally" else "Save to Personalized Contacts",
+                    tint = if (isSaved) vivaColors.connected else MaterialTheme.colorScheme.primary
                 )
             }
-
             IconButton(
-                onClick = onCall,
+                onClick = onDial,
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(46.dp)
                     .clip(CircleShape)
-                    .background(vivaColors.connected.copy(alpha = 0.18f))
-                    .testTag("call_contact_${contact.id}")
+                    .background(vivaColors.connected.copy(alpha = 0.16f))
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Call,
-                    contentDescription = "Call ${contact.name}",
+                    contentDescription = "Dial on phone",
                     tint = vivaColors.connected
                 )
             }
         }
     }
-}
-
-private fun rememberAvatarColor(name: String): Color {
-    val palette = listOf(
-        Color(0xFF00C2FF),
-        Color(0xFF2DF5A4),
-        Color(0xFFFFB74D),
-        Color(0xFF7C8CFF),
-        Color(0xFFFF6B8B)
-    )
-    return palette[abs(name.hashCode()) % palette.size]
 }

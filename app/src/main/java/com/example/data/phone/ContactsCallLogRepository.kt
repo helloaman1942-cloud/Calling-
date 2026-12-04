@@ -3,6 +3,7 @@ package com.example.data.phone
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.telephony.PhoneNumberUtils
@@ -35,6 +36,7 @@ class ContactsCallLogRepository(private val context: Context) {
                 ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
                 ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY,
                 ContactsContract.CommonDataKinds.Phone.NUMBER,
+                ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI,
                 ContactsContract.CommonDataKinds.Phone.STARRED
             )
 
@@ -49,6 +51,7 @@ class ContactsCallLogRepository(private val context: Context) {
                     val idCol = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
                     val nameCol = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY)
                     val numberCol = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    val photoCol = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
                     val starredCol = cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.STARRED)
 
                     while (cursor.moveToNext()) {
@@ -62,6 +65,7 @@ class ContactsCallLogRepository(private val context: Context) {
                         if (contactsMap.containsKey(dedupeKey)) continue
 
                         val displayName = rawName.ifBlank { rawNumber }
+                        val photoUri = cursor.getString(photoCol)
                         val systemStarred = cursor.getInt(starredCol) == 1
                         val isFav = systemStarred || localFavoriteKeys.contains(dedupeKey)
 
@@ -70,6 +74,7 @@ class ContactsCallLogRepository(private val context: Context) {
                             name = displayName,
                             phoneNumber = rawNumber,
                             normalizedNumber = normalized,
+                            photoUri = photoUri,
                             initials = extractInitials(displayName),
                             isFavorite = isFav,
                             systemStarred = systemStarred
@@ -81,6 +86,66 @@ class ContactsCallLogRepository(private val context: Context) {
             }
 
             contactsMap.values.toList()
+        }
+
+    suspend fun loadPickedContact(contactUri: Uri): ContactItem? =
+        withContext(Dispatchers.IO) {
+            try {
+                var contactId: String? = null
+                var displayName = ""
+                var photoUri: String? = null
+
+                context.contentResolver.query(
+                    contactUri,
+                    arrayOf(
+                        ContactsContract.Contacts._ID,
+                        ContactsContract.Contacts.DISPLAY_NAME_PRIMARY,
+                        ContactsContract.Contacts.PHOTO_THUMBNAIL_URI
+                    ),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        contactId = cursor.getString(0)
+                        displayName = cursor.getString(1)?.trim().orEmpty()
+                        photoUri = cursor.getString(2)
+                    }
+                }
+
+                val id = contactId ?: return@withContext null
+                var phoneNumber = ""
+                context.contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                    "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} = ?",
+                    arrayOf(id),
+                    null
+                )?.use { phoneCursor ->
+                    if (phoneCursor.moveToFirst()) {
+                        phoneNumber = phoneCursor.getString(0)?.trim().orEmpty()
+                    }
+                }
+
+                if (phoneNumber.isBlank()) return@withContext null
+                val normalized = PhoneNumberUtils.normalizeNumber(phoneNumber) ?: phoneNumber
+                val resolvedName = displayName.ifBlank { phoneNumber }
+
+                ContactItem(
+                    id = "$id|$normalized",
+                    name = resolvedName,
+                    phoneNumber = phoneNumber,
+                    normalizedNumber = normalized,
+                    photoUri = photoUri,
+                    initials = extractInitials(resolvedName),
+                    isFavorite = false,
+                    systemStarred = false
+                )
+            } catch (_: SecurityException) {
+                null
+            } catch (_: Exception) {
+                null
+            }
         }
 
     suspend fun loadCallLogs(limit: Int = 120): List<CallLogEntry> =

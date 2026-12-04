@@ -3,15 +3,15 @@ package com.example.bluetooth
 enum class BluetoothConnectionStatus(val label: String) {
     DISCONNECTED("Disconnected"),
     CONNECTING("Connecting..."),
-    CONNECTED("Connected via HFP"),
-    BONDED_IDLE("Paired (Standby)")
+    RECONNECTING("Reconnecting..."),
+    CONNECTED("Connected")
 }
 
 enum class ProximityLevel(val label: String, val rangeHint: String) {
     IMMEDIATE("Very Close", "< 1.5 m"),
     NEAR("Nearby", "1.5 – 5 m"),
     FAR("Far", "5 – 12 m"),
-    UNKNOWN("Signal Unavailable", "Measure via scan or connect")
+    UNKNOWN("Signal Unavailable", "Tap Refresh Signal to measure")
 }
 
 data class BluetoothDeviceUi(
@@ -19,10 +19,12 @@ data class BluetoothDeviceUi(
     val originalName: String,
     val customAlias: String? = null,
     val deviceType: String = "Bluetooth Device",
+    val transportType: String = "Classic",
     val isBonded: Boolean = false,
     val isBonding: Boolean = false,
     val isConnected: Boolean = false,
     val isHfpConnected: Boolean = false,
+    val isBleConnected: Boolean = false,
     val supportsHfp: Boolean = false,
     val rssiDbm: Int? = null,
     val batteryLevel: Int? = null,
@@ -62,10 +64,12 @@ data class BluetoothManagerState(
     val isScanning: Boolean = false,
     val connectionStatus: BluetoothConnectionStatus = BluetoothConnectionStatus.DISCONNECTED,
     val activeDevice: BluetoothDeviceUi? = null,
+    val lastConnectedDevice: BluetoothDeviceUi? = null,
     val pairedDevices: List<BluetoothDeviceUi> = emptyList(),
     val discoveredDevices: List<BluetoothDeviceUi> = emptyList(),
     val pairingPrompt: PairingPromptState? = null,
     val qrConnectionSessionActive: Boolean = false,
+    val reconnectAttempt: Int = 0,
     val statusBanner: BluetoothEventBanner? = null,
     val lastSignalMeasuredAt: Long? = null
 )

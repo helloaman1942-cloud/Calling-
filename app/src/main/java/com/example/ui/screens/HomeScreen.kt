@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -18,24 +19,28 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothSearching
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.Dialpad
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material.icons.rounded.PhoneInTalk
+import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Radar
-import androidx.compose.material.icons.rounded.Watch
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -44,6 +49,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,9 +66,11 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.bluetooth.BluetoothConnectionStatus
 import com.example.bluetooth.BluetoothManagerState
-import com.example.data.local.DeviceEntity
+import com.example.data.local.ConnectionHistoryEntity
+import com.example.data.local.SavedContactEntity
 import com.example.data.local.VivaSettings
 import com.example.telecom.FindPhoneState
+import com.example.ui.components.ContactPhotoAvatar
 import com.example.ui.components.PermissionActionCard
 import com.example.ui.components.RssiBarsIndicator
 import com.example.ui.components.WatchGradientCard
@@ -76,19 +84,21 @@ import com.example.ui.theme.LocalVivaColors
 fun HomeScreen(
     bluetoothState: BluetoothManagerState,
     settings: VivaSettings,
-    rememberedDevices: List<DeviceEntity>,
+    savedContacts: List<SavedContactEntity>,
+    connectionHistory: List<ConnectionHistoryEntity>,
     findPhoneState: FindPhoneState,
-    isDefaultDialer: Boolean,
     onRequestBluetoothPermissions: () -> Unit,
     onEnableBluetooth: () -> Unit,
+    onManualReconnect: () -> Unit,
+    onDisconnectDevice: (String) -> Unit,
+    onClearBtBanner: () -> Unit,
     onOpenPairing: () -> Unit,
     onNavigateDialer: () -> Unit,
     onNavigateContacts: () -> Unit,
     onNavigateRecents: () -> Unit,
     onNavigateFindPhone: () -> Unit,
-    onConnectDevice: (String) -> Unit,
-    onDisconnectDevice: (String) -> Unit,
-    onRequestDefaultDialer: () -> Unit,
+    onDialSavedContact: (String) -> Unit,
+    onClearHistory: () -> Unit,
     onThemeModeChange: (AppThemeMode) -> Unit,
     onAutoReconnectChange: (Boolean) -> Unit,
     onNotifyDisconnectChange: (Boolean) -> Unit,
@@ -96,8 +106,11 @@ fun HomeScreen(
 ) {
     val vivaColors = LocalVivaColors.current
     val activeDevice = bluetoothState.activeDevice
-    val isConnected = activeDevice != null && activeDevice.isConnected
-    val isConnecting = bluetoothState.connectionStatus == BluetoothConnectionStatus.CONNECTING
+    val lastDevice = bluetoothState.lastConnectedDevice
+    val isConnected = bluetoothState.connectionStatus == BluetoothConnectionStatus.CONNECTED && activeDevice != null
+    val isConnectingOrReconnecting =
+        bluetoothState.connectionStatus == BluetoothConnectionStatus.CONNECTING ||
+            bluetoothState.connectionStatus == BluetoothConnectionStatus.RECONNECTING
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -110,7 +123,7 @@ fun HomeScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Top Brand Header
+            // Header
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -143,13 +156,52 @@ fun HomeScreen(
                 }
             }
 
-            // Bluetooth Permission / Enable Banner if needed
+            // Status / Error Banner
+            item {
+                AnimatedVisibility(visible = bluetoothState.statusBanner != null) {
+                    bluetoothState.statusBanner?.let { banner ->
+                        Surface(
+                            color = if (banner.isError) vivaColors.danger.copy(alpha = 0.16f)
+                            else vivaColors.connected.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                (if (banner.isError) vivaColors.danger else vivaColors.connected).copy(alpha = 0.5f)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (banner.isError) Icons.Rounded.ErrorOutline
+                                    else Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = if (banner.isError) vivaColors.danger else vivaColors.connected
+                                )
+                                Text(
+                                    text = banner.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = onClearBtBanner) {
+                                    Text("Dismiss")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bluetooth Permission / Enable Banner
             if (!bluetoothState.hasBluetoothPermissions) {
                 item {
                     PermissionActionCard(
                         icon = Icons.Rounded.BluetoothSearching,
                         title = "Enable Nearby Bluetooth Access",
-                        description = "Allow Bluetooth permissions to scan nearby smartwatches, monitor HFP calling status, and pair via QR.",
+                        description = "Allow Bluetooth permissions to connect to your phone or watch, monitor connection stability, and auto-reconnect.",
                         buttonLabel = "Allow Bluetooth",
                         testTag = "grant_bluetooth_permission_btn",
                         onActionClick = onRequestBluetoothPermissions
@@ -160,7 +212,7 @@ fun HomeScreen(
                     PermissionActionCard(
                         icon = Icons.Rounded.Bluetooth,
                         title = "Bluetooth Is Off",
-                        description = "Turn on Bluetooth to connect your smartwatch or calling headset.",
+                        description = "Turn on Bluetooth to connect and automatically restore your companion link.",
                         buttonLabel = "Turn On Bluetooth",
                         testTag = "enable_bluetooth_btn",
                         onActionClick = onEnableBluetooth
@@ -168,10 +220,16 @@ fun HomeScreen(
                 }
             }
 
-            // Hero Smartwatch Bezel Card
+            // Large Bluetooth Connection Status Dashboard Card
             item {
+                val statusColor = when (bluetoothState.connectionStatus) {
+                    BluetoothConnectionStatus.CONNECTED -> vivaColors.connected
+                    BluetoothConnectionStatus.CONNECTING,
+                    BluetoothConnectionStatus.RECONNECTING -> vivaColors.signalAccent
+                    BluetoothConnectionStatus.DISCONNECTED -> vivaColors.danger
+                }
                 WatchGradientCard(
-                    accentBorder = if (isConnected) vivaColors.connected.copy(alpha = 0.6f) else null
+                    accentBorder = statusColor.copy(alpha = 0.55f)
                 ) {
                     Box(modifier = Modifier.fillMaxWidth()) {
                         Image(
@@ -193,14 +251,14 @@ fun HomeScreen(
                             ) {
                                 WatchSignalBezel(
                                     isConnected = isConnected,
-                                    isConnecting = isConnecting,
-                                    rssiDbm = activeDevice?.rssiDbm,
-                                    size = 96.dp
+                                    isConnecting = isConnectingOrReconnecting,
+                                    rssiDbm = activeDevice?.rssiDbm ?: lastDevice?.rssiDbm,
+                                    size = 98.dp
                                 ) {
                                     Surface(
                                         shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-                                        modifier = Modifier.size(64.dp)
+                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                                        modifier = Modifier.size(66.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(
@@ -209,8 +267,7 @@ fun HomeScreen(
                                                     isConnected = isConnected
                                                 ),
                                                 contentDescription = "Bluetooth Status",
-                                                tint = if (isConnected) vivaColors.connected
-                                                else MaterialTheme.colorScheme.primary,
+                                                tint = statusColor,
                                                 modifier = Modifier.size(30.dp)
                                             )
                                         }
@@ -223,40 +280,47 @@ fun HomeScreen(
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(50),
-                                        color = (if (isConnected) vivaColors.connected
-                                        else MaterialTheme.colorScheme.primary).copy(alpha = 0.16f)
+                                        color = statusColor.copy(alpha = 0.18f)
                                     ) {
                                         Text(
-                                            text = if (activeDevice?.isHfpConnected == true) {
-                                                "HFP Calling Ready"
+                                            text = if (bluetoothState.connectionStatus == BluetoothConnectionStatus.RECONNECTING &&
+                                                bluetoothState.reconnectAttempt > 0
+                                            ) {
+                                                "Reconnecting (Attempt ${bluetoothState.reconnectAttempt})"
                                             } else {
-                                                bluetoothState.connectionStatus.label
+                                                bluetoothState.connectionStatus.label.uppercase()
                                             },
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (isConnected) vivaColors.connected
-                                            else MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.Bold,
+                                            color = statusColor,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                         )
                                     }
+
                                     Text(
                                         text = activeDevice?.displayName
-                                            ?: bluetoothState.pairedDevices.firstOrNull()?.displayName
-                                            ?: "No Watch Paired",
+                                            ?: lastDevice?.displayName
+                                            ?: "No Device Connected",
                                         style = MaterialTheme.typography.headlineMedium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+
                                     Text(
-                                        text = activeDevice?.deviceType
-                                            ?: if (bluetoothState.pairedDevices.isNotEmpty()) "Tap Connect or Pair a new device"
-                                            else "Pair a smartwatch or HFP headset",
+                                        text = when {
+                                            activeDevice != null -> "${activeDevice.deviceType} • ${activeDevice.transportType}"
+                                            lastDevice != null -> "Last connected: ${formatTimestamp(lastDevice.lastConnectedAt)}"
+                                            else -> "Pair a Bluetooth phone or watch to begin"
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
 
-                            // Telemetry row: Signal + Battery + Last Connected
+                            // Signal & Battery row (battery only when supported)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -271,12 +335,12 @@ fun HomeScreen(
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Text(
-                                            text = "SIGNAL",
+                                            text = "SIGNAL (RSSI)",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                         RssiBarsIndicator(
-                                            rssiDbm = activeDevice?.rssiDbm,
+                                            rssiDbm = activeDevice?.rssiDbm ?: lastDevice?.rssiDbm,
                                             isConnected = isConnected
                                         )
                                     }
@@ -292,7 +356,7 @@ fun HomeScreen(
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Text(
-                                            text = "BATTERY",
+                                            text = "DEVICE BATTERY",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -307,7 +371,7 @@ fun HomeScreen(
                                             Spacer(modifier = Modifier.width(4.dp))
                                             Text(
                                                 text = activeDevice?.batteryLevel?.let { "$it%" }
-                                                    ?: "Not reported",
+                                                    ?: "Not supported",
                                                 style = MaterialTheme.typography.labelMedium,
                                                 maxLines = 1
                                             )
@@ -316,11 +380,31 @@ fun HomeScreen(
                                 }
                             }
 
-                            // Primary connection action row
+                            // Manual Reconnect + Disconnect / Manage Row
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                Button(
+                                    onClick = onManualReconnect,
+                                    enabled = !isConnectingOrReconnecting && bluetoothState.hasBluetoothPermissions && bluetoothState.isBluetoothEnabled,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("home_manual_reconnect_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        if (isConnectingOrReconnecting) "Connecting..."
+                                        else if (isConnected) "Reconnect"
+                                        else "Reconnect"
+                                    )
+                                }
+
                                 if (activeDevice != null) {
                                     OutlinedButton(
                                         onClick = { onDisconnectDevice(activeDevice.address) },
@@ -330,24 +414,15 @@ fun HomeScreen(
                                     ) {
                                         Text("Disconnect")
                                     }
-                                } else if (bluetoothState.pairedDevices.isNotEmpty()) {
-                                    val candidate = bluetoothState.pairedDevices.first()
-                                    Button(
-                                        onClick = { onConnectDevice(candidate.address) },
+                                } else {
+                                    FilledTonalButton(
+                                        onClick = onOpenPairing,
                                         modifier = Modifier
                                             .weight(1f)
-                                            .testTag("home_reconnect_btn")
+                                            .testTag("home_manage_devices_btn")
                                     ) {
-                                        Text("Connect ${candidate.displayName.take(14)}")
+                                        Text("Devices")
                                     }
-                                }
-                                FilledTonalButton(
-                                    onClick = onOpenPairing,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("home_manage_devices_btn")
-                                ) {
-                                    Text("Devices & QR")
                                 }
                             }
                         }
@@ -355,12 +430,159 @@ fun HomeScreen(
                 }
             }
 
-            // 2x2 Smartwatch Quick Calling & Locate Grid
+            // Personalized Contacts Quick Access Strip
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Personalized Contacts",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = if (savedContacts.isEmpty()) "Add Contacts" else "View All",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onNavigateContacts)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            item {
+                if (savedContacts.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onNavigateContacts)
+                            .testTag("home_add_personalized_contacts")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PersonAdd,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Pin Favorite Contacts Locally",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "Select contacts from your phone list for instant watch-style access.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(savedContacts.take(8), key = { it.contactKey }) { contact ->
+                            Surface(
+                                shape = RoundedCornerShape(22.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (contact.isFavorite) vivaColors.warning.copy(alpha = 0.45f)
+                                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier
+                                    .width(146.dp)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .clickable { onDialSavedContact(contact.phoneNumber) }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.TopEnd) {
+                                        ContactPhotoAvatar(
+                                            name = contact.displayName,
+                                            photoUri = contact.photoUri,
+                                            size = 52.dp
+                                        )
+                                        if (contact.isFavorite) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Star,
+                                                contentDescription = "Favorite",
+                                                tint = vivaColors.warning,
+                                                modifier = Modifier
+                                                    .size(16.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.surface)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = contact.displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = contact.phoneNumber,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = vivaColors.connected.copy(alpha = 0.16f)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Call,
+                                                contentDescription = null,
+                                                tint = vivaColors.connected,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "Phone Dial",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = vivaColors.connected
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Quick Watch Shortcuts
             item {
                 Text(
-                    text = "Quick Watch Actions",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(top = 4.dp)
+                    text = "Smart Companion Controls",
+                    style = MaterialTheme.typography.titleMedium
                 )
             }
 
@@ -371,8 +593,8 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         QuickDashboardTile(
-                            title = "Quick Dial",
-                            subtitle = "Smart keypad",
+                            title = "Phone Dialer",
+                            subtitle = "Requires phone",
                             icon = Icons.Rounded.Dialpad,
                             accent = vivaColors.signalAccent,
                             testTag = "shortcut_dialer",
@@ -381,7 +603,7 @@ fun HomeScreen(
                         )
                         QuickDashboardTile(
                             title = "Contacts",
-                            subtitle = "One-tap call",
+                            subtitle = "${savedContacts.size} saved locally",
                             icon = Icons.Rounded.Contacts,
                             accent = vivaColors.connected,
                             testTag = "shortcut_contacts",
@@ -395,7 +617,7 @@ fun HomeScreen(
                     ) {
                         QuickDashboardTile(
                             title = "Recent Calls",
-                            subtitle = "History & redial",
+                            subtitle = "Phone call log",
                             icon = Icons.Rounded.History,
                             accent = vivaColors.warning,
                             testTag = "shortcut_recents",
@@ -403,8 +625,8 @@ fun HomeScreen(
                             modifier = Modifier.weight(1f)
                         )
                         QuickDashboardTile(
-                            title = "Find Phone",
-                            subtitle = if (findPhoneState.isRinging) "ALARM ACTIVE" else "Ring & flash",
+                            title = "Find Device",
+                            subtitle = if (findPhoneState.isRinging) "ALARM ACTIVE" else "RSSI & ring alert",
                             icon = Icons.Rounded.Radar,
                             accent = if (findPhoneState.isRinging) vivaColors.danger else MaterialTheme.colorScheme.primary,
                             testTag = "shortcut_find_phone",
@@ -415,7 +637,7 @@ fun HomeScreen(
                 }
             }
 
-            // Calling Architecture & Default Dialer Card
+            // Recent Connection History Card
             item {
                 WatchGradientCard {
                     Column(
@@ -423,114 +645,65 @@ fun HomeScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PhoneInTalk,
-                                contentDescription = null,
-                                tint = vivaColors.signalAccent
+                            Text(
+                                text = "Recent Connection History",
+                                style = MaterialTheme.typography.titleMedium
                             )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Smartphone SIM & Telecom Calling",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Text(
-                                    text = if (isDefaultDialer) {
-                                        "Active as Default Phone Handler • Full Answer, Reject, Mute & HFP Routing enabled"
-                                    } else {
-                                        "Uses your phone's SIM & mobile network. Set VIVA as Phone handler to unlock in-app Answer/Reject/Mute screen."
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            if (connectionHistory.isNotEmpty()) {
+                                TextButton(onClick = onClearHistory) {
+                                    Text("Clear")
+                                }
                             }
                         }
-                        if (!isDefaultDialer) {
-                            OutlinedButton(
-                                onClick = onRequestDefaultDialer,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("enable_default_dialer_btn")
-                            ) {
-                                Text("Enable Full In-Call Controls")
-                            }
-                        }
-                    }
-                }
-            }
 
-            // Remembered Devices Preview
-            if (rememberedDevices.isNotEmpty()) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "My Trusted Devices",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Text(
-                            text = "Manage all",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable(onClick = onOpenPairing)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-
-                item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        rememberedDevices.take(3).forEach { saved ->
-                            val live = bluetoothState.pairedDevices.firstOrNull { it.address == saved.address }
-                            val connected = live?.isConnected == true
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (connected) vivaColors.connected.copy(alpha = 0.6f)
-                                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable(onClick = onOpenPairing)
-                            ) {
+                        if (connectionHistory.isEmpty()) {
+                            Text(
+                                text = "No Bluetooth connection events recorded yet. Connect or pair a device to view live history.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            connectionHistory.take(5).forEach { event ->
+                                val badgeColor = when (event.eventType) {
+                                    "Connected", "Reconnected", "Paired" -> vivaColors.connected
+                                    "Timeout" -> vivaColors.warning
+                                    else -> vivaColors.danger
+                                }
                                 Row(
-                                    modifier = Modifier.padding(14.dp),
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Watch,
-                                        contentDescription = null,
-                                        tint = if (connected) vivaColors.connected else MaterialTheme.colorScheme.primary
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(badgeColor)
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = saved.displayName,
-                                            style = MaterialTheme.typography.titleMedium,
+                                            text = "${event.eventType} • ${event.deviceName}",
+                                            style = MaterialTheme.typography.bodyLarge,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = if (connected) "Connected • ${saved.deviceType}"
-                                            else "Last seen ${formatTimestamp(saved.lastConnectedAt)}",
+                                            text = buildString {
+                                                append(event.detail)
+                                                append(" • ")
+                                                append(formatTimestamp(event.timestamp))
+                                                event.rssiDbm?.let { append(" • $it dBm") }
+                                            },
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                                        contentDescription = "Manage Device",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
                                 }
                             }
                         }
@@ -538,7 +711,34 @@ fun HomeScreen(
                 }
             }
 
-            // Companion Preferences (Theme & Notifications)
+            // Companion Scope & Privacy Note
+            item {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = vivaColors.signalAccent
+                        )
+                        Text(
+                            text = "VIVA Bluetooth connects strictly via Bluetooth to access supported phone-connected features. It does not place independent calls without a connected phone, and your saved contacts stay private on this device.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Appearance & Stability Settings
             item {
                 WatchGradientCard {
                     Column(
@@ -554,7 +754,7 @@ fun HomeScreen(
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary
                             )
-                            Text("Appearance & Alerts", style = MaterialTheme.typography.titleMedium)
+                            Text("Appearance & Link Stability", style = MaterialTheme.typography.titleMedium)
                         }
 
                         Row(
@@ -580,20 +780,20 @@ fun HomeScreen(
                         }
 
                         PreferenceSwitchRow(
-                            title = "Auto-reconnect trusted devices",
-                            subtitle = "Automatically restore HFP link when in range",
+                            title = "Auto-reconnect paired device",
+                            subtitle = "Uses bounded backoff when Bluetooth turns on or link drops",
                             checked = settings.autoReconnectEnabled,
                             onCheckedChange = onAutoReconnectChange
                         )
                         PreferenceSwitchRow(
                             title = "Notify on disconnect",
-                            subtitle = "Alert immediately if watch drops Bluetooth link",
+                            subtitle = "Alert if companion Bluetooth link disconnects unexpectedly",
                             checked = settings.notifyOnDisconnect,
                             onCheckedChange = onNotifyDisconnectChange
                         )
                         PreferenceSwitchRow(
                             title = "Notify on reconnect",
-                            subtitle = "Confirm when companion connection resumes",
+                            subtitle = "Confirm when Bluetooth connection is restored",
                             checked = settings.notifyOnReconnect,
                             onCheckedChange = onNotifyReconnectChange
                         )

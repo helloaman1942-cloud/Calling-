@@ -10,7 +10,7 @@ import com.example.data.local.VivaDatabase
 import com.example.data.local.VivaRepository
 import com.example.data.phone.ContactsCallLogRepository
 import com.example.telecom.FindPhoneController
-import com.example.telecom.VivaCallManager
+import com.example.telecom.PhoneCallDispatcher
 
 class AppContainer(context: Context) {
     private val database = VivaDatabase.getInstance(context)
@@ -31,10 +31,7 @@ class AppContainer(context: Context) {
         qrSecurityManager = qrSecurityManager
     )
 
-    val callManager = VivaCallManager(
-        context = context,
-        contactsRepo = contactsCallLogRepository
-    )
+    val phoneCallDispatcher = PhoneCallDispatcher(context)
 
     val findPhoneController = FindPhoneController(context)
 }

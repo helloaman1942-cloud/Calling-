@@ -1,7 +1,7 @@
 package com.example.ui
 
 import android.app.Application
-import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.VivaApplication
@@ -9,13 +9,13 @@ import com.example.bluetooth.ActiveQrSession
 import com.example.bluetooth.BluetoothManagerState
 import com.example.bluetooth.QrPairingPayload
 import com.example.bluetooth.QrValidationResult
+import com.example.data.local.ConnectionHistoryEntity
 import com.example.data.local.DeviceEntity
+import com.example.data.local.SavedContactEntity
 import com.example.data.local.VivaSettings
 import com.example.data.phone.CallLogEntry
 import com.example.data.phone.CallRecordType
 import com.example.data.phone.ContactItem
-import com.example.telecom.ActiveCallState
-import com.example.telecom.CallAudioRoute
 import com.example.telecom.FindPhoneState
 import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.delay
@@ -23,7 +23,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -42,8 +41,8 @@ data class ContactsUiState(
     val isLoading: Boolean = false,
     val query: String = "",
     val filter: ContactsFilter = ContactsFilter.ALL,
-    val allContacts: List<ContactItem> = emptyList(),
-    val filteredContacts: List<ContactItem> = emptyList()
+    val allPhoneContacts: List<ContactItem> = emptyList(),
+    val filteredPhoneContacts: List<ContactItem> = emptyList()
 )
 
 data class RecentsUiState(
@@ -66,13 +65,12 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as VivaApplication).container
     private val repository = container.repository
     val bluetoothManager = container.bluetoothManager
-    val callManager = container.callManager
+    val phoneCallDispatcher = container.phoneCallDispatcher
     val findPhoneController = container.findPhoneController
     val qrSecurityManager = container.qrSecurityManager
 
     val bluetoothState: StateFlow<BluetoothManagerState> = bluetoothManager.state
-    val activeCall: StateFlow<ActiveCallState?> = callManager.activeCall
-    val callFeedback: StateFlow<String?> = callManager.callFeedback
+    val callFeedback: StateFlow<String?> = phoneCallDispatcher.feedback
     val findPhoneState: StateFlow<FindPhoneState> = findPhoneController.state
 
     val settings: StateFlow<VivaSettings> = repository.settings.stateIn(
@@ -82,6 +80,18 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val rememberedDevices: StateFlow<List<DeviceEntity>> = repository.rememberedDevices.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val savedContacts: StateFlow<List<SavedContactEntity>> = repository.savedContacts.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val connectionHistory: StateFlow<List<ConnectionHistoryEntity>> = repository.connectionHistory.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
@@ -99,16 +109,13 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
     private val _dialerMatchedName = MutableStateFlow<String?>(null)
     val dialerMatchedName: StateFlow<String?> = _dialerMatchedName.asStateFlow()
 
-    private val _isDefaultDialer = MutableStateFlow(callManager.isDefaultDialer())
-    val isDefaultDialer: StateFlow<Boolean> = _isDefaultDialer.asStateFlow()
-
     private val _qrState = MutableStateFlow(QrPairingUiState())
     val qrState: StateFlow<QrPairingUiState> = _qrState.asStateFlow()
 
     init {
         refreshPermissionsAndData()
         viewModelScope.launch {
-            repository.favorites.collect {
+            repository.savedContacts.collect {
                 if (repository.hasContactsPermission()) {
                     loadContacts()
                 }
@@ -132,7 +139,6 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshPermissionsAndData() {
         bluetoothManager.updatePermissionState()
-        _isDefaultDialer.value = callManager.isDefaultDialer()
         loadContacts()
         loadCallLogs()
     }
@@ -140,19 +146,24 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
     fun loadContacts() {
         val hasPerm = repository.hasContactsPermission()
         if (!hasPerm) {
-            _contactsState.update { it.copy(hasPermission = false, allContacts = emptyList(), filteredContacts = emptyList()) }
+            _contactsState.update {
+                it.copy(hasPermission = false, allPhoneContacts = emptyList(), filteredPhoneContacts = emptyList())
+            }
             return
         }
         viewModelScope.launch {
             _contactsState.update { it.copy(hasPermission = true, isLoading = true) }
-            val localFavs = repository.favorites.first().map { it.contactKey }.toSet()
-            val list = repository.loadContacts(localFavs)
+            val localFavKeys = repository.savedContacts.first()
+                .filter { it.isFavorite }
+                .map { it.contactKey }
+                .toSet()
+            val list = repository.loadContacts(localFavKeys)
             _contactsState.update { state ->
                 state.copy(
                     hasPermission = true,
                     isLoading = false,
-                    allContacts = list,
-                    filteredContacts = filterContacts(list, state.query, state.filter)
+                    allPhoneContacts = list,
+                    filteredPhoneContacts = filterContacts(list, state.query, state.filter)
                 )
             }
         }
@@ -162,7 +173,7 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
         _contactsState.update { state ->
             state.copy(
                 query = query,
-                filteredContacts = filterContacts(state.allContacts, query, state.filter)
+                filteredPhoneContacts = filterContacts(state.allPhoneContacts, query, state.filter)
             )
         }
     }
@@ -171,15 +182,35 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
         _contactsState.update { state ->
             state.copy(
                 filter = filter,
-                filteredContacts = filterContacts(state.allContacts, state.query, filter)
+                filteredPhoneContacts = filterContacts(state.allPhoneContacts, state.query, filter)
             )
         }
     }
 
-    fun toggleFavoriteContact(contact: ContactItem) {
+    fun savePersonalizedContact(contact: ContactItem, favorite: Boolean = false) {
         viewModelScope.launch {
-            repository.toggleFavorite(contact)
-            loadContacts()
+            repository.savePersonalizedContact(contact, favorite)
+        }
+    }
+
+    fun addPickedContactFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val picked = repository.loadPickedContact(uri)
+            if (picked != null) {
+                repository.savePersonalizedContact(picked, favorite = true)
+            }
+        }
+    }
+
+    fun toggleSavedContactFavorite(contactKey: String, currentlyFavorite: Boolean) {
+        viewModelScope.launch {
+            repository.setSavedContactFavorite(contactKey, !currentlyFavorite)
+        }
+    }
+
+    fun removeSavedContact(contactKey: String) {
+        viewModelScope.launch {
+            repository.removeSavedContact(contactKey)
         }
     }
 
@@ -236,7 +267,7 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Dialer actions
+    // Dialer actions (always routed through connected phone)
     fun appendDialerDigit(digit: String) {
         val updated = _dialerNumber.value + digit
         _dialerNumber.value = updated
@@ -254,40 +285,37 @@ class VivaViewModel(application: Application) : AndroidViewModel(application) {
         _dialerMatchedName.value = null
     }
 
-    fun setDialerNumber(number: String) {
-        _dialerNumber.value = number
-        lookupDialerMatch(number)
-    }
-
     private fun lookupDialerMatch(number: String) {
         if (number.length < 3) {
             _dialerMatchedName.value = null
             return
         }
         val clean = number.filter { it.isDigit() }
-        val match = _contactsState.value.allContacts.firstOrNull { contact ->
+        val savedMatch = savedContacts.value.firstOrNull {
+            it.phoneNumber.filter { ch -> ch.isDigit() }.endsWith(clean)
+        }?.displayName
+        val phoneMatch = _contactsState.value.allPhoneContacts.firstOrNull { contact ->
             val contactDigits = contact.normalizedNumber.filter { it.isDigit() }
             contactDigits.endsWith(clean) || contactDigits.contains(clean)
         }?.name ?: repository.lookupContactName(number)
-        _dialerMatchedName.value = match
+        _dialerMatchedName.value = savedMatch ?: phoneMatch
     }
 
-    fun placeCall(number: String) {
-        callManager.placeCall(number)
+    fun dialThroughPhone(number: String) {
+        val isConnected = bluetoothState.value.activeDevice != null
+        phoneCallDispatcher.dialThroughPhone(number, isBluetoothConnected = isConnected)
     }
 
-    fun createDefaultDialerIntent(): Intent? = callManager.createDefaultDialerIntent()
+    fun clearCallFeedback() = phoneCallDispatcher.clearFeedback()
 
-    // Active Call controls
-    fun answerCall() = callManager.answerCall()
-    fun rejectCall() = callManager.rejectCall()
-    fun endCall() = callManager.endCall()
-    fun toggleMute() = callManager.toggleMute()
-    fun setAudioRoute(route: CallAudioRoute) = callManager.setAudioRoute(route)
-    fun playInCallDtmf(digit: Char) = callManager.playDtmf(digit)
-    fun clearCallFeedback() = callManager.clearFeedback()
+    // Bluetooth connection actions
+    fun manualReconnect() = bluetoothManager.manualReconnect()
+    fun refreshLiveSignal() = bluetoothManager.refreshLiveSignal()
+    fun clearConnectionHistory() {
+        viewModelScope.launch { repository.clearConnectionHistory() }
+    }
 
-    // Find My Phone controls
+    // Find My Device controls
     fun toggleFindMyPhone() {
         if (findPhoneState.value.isRinging) {
             findPhoneController.stopAlarm()

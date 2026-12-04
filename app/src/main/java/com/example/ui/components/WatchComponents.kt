@@ -1,6 +1,7 @@
 package com.example.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
+import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -10,8 +11,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,19 +30,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothConnected
 import androidx.compose.material.icons.rounded.BluetoothDisabled
-import androidx.compose.material.icons.rounded.Call
-import androidx.compose.material.icons.rounded.CallEnd
-import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -49,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,21 +54,25 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.bluetooth.PairingPromptState
-import com.example.telecom.ActiveCallState
-import com.example.telecom.CallPhase
 import com.example.ui.theme.LocalVivaColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun WatchSignalBezel(
@@ -123,14 +123,12 @@ fun WatchSignalBezel(
             val arcSize = Size(this.size.width - inset * 2, this.size.height - inset * 2)
             val topLeft = Offset(inset, inset)
 
-            // Outer tick bezel
             drawCircle(
                 color = ringColor.copy(alpha = 0.16f),
                 radius = (this.size.minDimension / 2f) - 2.dp.toPx(),
                 style = Stroke(width = 1.5.dp.toPx())
             )
 
-            // Track arc
             drawArc(
                 color = ringColor.copy(alpha = 0.22f),
                 startAngle = 135f,
@@ -164,6 +162,75 @@ fun WatchSignalBezel(
             }
         }
         content()
+    }
+}
+
+@Composable
+fun ContactPhotoAvatar(
+    name: String,
+    photoUri: String?,
+    size: Dp = 48.dp,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = photoUri) {
+        value = if (photoUri.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                try {
+                    context.contentResolver.openInputStream(Uri.parse(photoUri))?.use { stream ->
+                        BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+    }
+
+    val initials = remember(name) {
+        val parts = name.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        when {
+            parts.isEmpty() -> "?"
+            parts.size == 1 -> parts[0].take(2).uppercase()
+            else -> "${parts.first().first()}${parts.last().first()}".uppercase()
+        }
+    }
+    val palette = remember {
+        listOf(
+            Color(0xFF00C2FF),
+            Color(0xFF2DF5A4),
+            Color(0xFFFFB74D),
+            Color(0xFF7C8CFF),
+            Color(0xFFFF6B8B)
+        )
+    }
+    val accent = palette[abs(name.hashCode()) % palette.size]
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(accent.copy(alpha = 0.22f)),
+        contentAlignment = Alignment.Center
+    ) {
+        val img = bitmap
+        if (img != null) {
+            Image(
+                bitmap = img,
+                contentDescription = "$name photo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = initials,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = accent
+            )
+        }
     }
 }
 
@@ -269,94 +336,6 @@ fun PermissionActionCard(
                     modifier = Modifier.testTag(testTag)
                 ) {
                     Text(buttonLabel)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun ActiveCallBanner(
-    callState: ActiveCallState?,
-    onOpenCallUi: () -> Unit,
-    onAnswer: () -> Unit,
-    onHangupOrReject: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val vivaColors = LocalVivaColors.current
-    AnimatedVisibility(visible = callState != null, modifier = modifier) {
-        if (callState != null) {
-            val isRinging = callState.phase == CallPhase.RINGING
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
-                    .clickable(onClick = onOpenCallUi),
-                shape = RoundedCornerShape(22.dp),
-                color = if (isRinging) vivaColors.connected.copy(alpha = 0.18f)
-                else MaterialTheme.colorScheme.primaryContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (isRinging) vivaColors.connected else MaterialTheme.colorScheme.primary
-                )
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PhoneInTalk,
-                        contentDescription = "Active Call",
-                        tint = if (isRinging) vivaColors.connected else MaterialTheme.colorScheme.primary
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = callState.callerName,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (callState.phase == CallPhase.ACTIVE) {
-                                "${callState.phase.label} • ${formatCallDuration(callState.durationSeconds)}"
-                            } else {
-                                callState.phase.label
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (isRinging) {
-                        IconButton(
-                            onClick = onAnswer,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(vivaColors.connected)
-                                .testTag("banner_answer_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Call,
-                                contentDescription = "Answer Call",
-                                tint = Color.Black
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = onHangupOrReject,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(vivaColors.danger)
-                            .testTag("banner_end_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CallEnd,
-                            contentDescription = if (isRinging) "Reject Call" else "End Call",
-                            tint = Color.White
-                        )
-                    }
                 }
             }
         }

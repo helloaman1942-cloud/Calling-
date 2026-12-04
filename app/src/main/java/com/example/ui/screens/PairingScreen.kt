@@ -126,6 +126,7 @@ fun PairingScreen(
     onPairDevice: (String) -> Unit,
     onConnectDevice: (String) -> Unit,
     onDisconnectDevice: (String) -> Unit,
+    onManualReconnect: () -> Unit,
     onForgetDevice: (String) -> Unit,
     onRenameDevice: (String, String) -> Unit,
     onToggleAutoReconnectDevice: (String, Boolean) -> Unit,
@@ -265,6 +266,7 @@ fun PairingScreen(
                     onPairDevice = onPairDevice,
                     onConnectDevice = onConnectDevice,
                     onDisconnectDevice = onDisconnectDevice,
+                    onManualReconnect = onManualReconnect,
                     onOpenSystemBtSettings = onOpenSystemBtSettings
                 )
                 3 -> MyDevicesTab(
@@ -655,6 +657,7 @@ private fun NearbyDevicesTab(
     onPairDevice: (String) -> Unit,
     onConnectDevice: (String) -> Unit,
     onDisconnectDevice: (String) -> Unit,
+    onManualReconnect: () -> Unit,
     onOpenSystemBtSettings: () -> Unit
 ) {
     val vivaColors = LocalVivaColors.current
@@ -743,11 +746,26 @@ private fun NearbyDevicesTab(
 
         // Paired Devices Section
         item {
-            Text(
-                text = "Paired Devices (${bluetoothState.pairedDevices.size})",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(top = 4.dp)
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Paired Devices (${bluetoothState.pairedDevices.size})",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (bluetoothState.pairedDevices.isNotEmpty()) {
+                    TextButton(
+                        onClick = onManualReconnect,
+                        modifier = Modifier.testTag("nearby_manual_reconnect_btn")
+                    ) {
+                        Text("Reconnect Last")
+                    }
+                }
+            }
         }
 
         if (bluetoothState.pairedDevices.isEmpty()) {
@@ -880,7 +898,7 @@ private fun BluetoothDeviceCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${device.deviceType} • ${device.address}",
+                    text = "${device.deviceType} • ${device.transportType} • ${device.address}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

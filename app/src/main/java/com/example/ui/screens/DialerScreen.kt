@@ -132,10 +132,11 @@ fun DialerScreen(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
                 ) {
                     Text(
-                        text = connectedDeviceName?.let { "Calling via Phone + $it" }
-                            ?: "Calling via Phone SIM",
+                        text = connectedDeviceName?.let { "Connected: $it • Dials via Phone" }
+                            ?: "No Bluetooth device • Opens Phone Dialer",
                         style = MaterialTheme.typography.labelSmall,
-                        color = vivaColors.signalAccent,
+                        color = if (connectedDeviceName != null) vivaColors.connected
+                        else vivaColors.signalAccent,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
